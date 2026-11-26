@@ -971,6 +971,41 @@ What turns a teaching compiler into something you'd build a project with:
     reach. Harness checks pin the 1023/1024 boundary in lpp1 and in raw langc,
     and a generated program with 600 macros, a 1023-byte `#define`, and a
     1023-byte line runs natively.
+  - ⏳ **Conditional preprocessing** — `#ifdef`, `#ifndef`, `#else` and
+    `#endif` in lpp1, with C's meaning, for two uses. *Header guards*: a
+    header cannot be included twice today, because its macros are expanded
+    inside its own second `#define`s (`#define MR_RESULT 1` arrives as
+    `#define 1 1`, "wrong macro name"), so a unit that includes `gdb.he`
+    must not also include `mi.he`, which `gdb.he` includes. *Per-target
+    code*: this also needs a predefined name for each target, which lpp1
+    does not have (it could come from the driver's `-march`). Today lpp1
+    passes the four directives through, and langc rejects each as a wrong
+    top-level declaration. The stage-0 transpiler hands directives to C's
+    preprocessor unchanged, so it needs no change as long as the meaning
+    stays C's.
+  - ⏳ **`static` for file-private names** — internal linkage for top-level
+    functions and variables. Every top-level name is global today, so units
+    keep apart by prefixes: five IDE units each have a private
+    string-length helper, under five names (`strlen2`, `mnstrlen`, `bmlen`,
+    `gdlen`, `milen`). The code side is small: a `static` name gets no
+    `.globl` and no DWARF `DW_AT_external`, and two units may then each
+    define one of the same name. `static` is a syntax error today ("wrong
+    declaration- top level"). C's other `static`, a local that keeps its
+    value between calls, is a separate question.
+  - ⏳ **Typed indirect calls** — an indirect call returns `int` and takes
+    only integer and pointer arguments (LANGUAGE.md §9.2). A pointer result
+    works once stored in a pointer variable (`p=f(0);`) but not in place
+    (`f(0)[0]` is "need a pointer"), and a `double` can be neither passed
+    nor returned. A function address lives in an `int`, so the call site
+    has no type to go by: the design question is how a program says what
+    it calls (a typed function-pointer declaration, or a type written at
+    the call). The IDE's case is in IDE.md §6: handler tables whose
+    handlers return pointers. **Bug found while writing this entry**: the
+    bare name of a `double`-returning function, used as a value, is
+    converted as though the address were a `double`, on all five targets
+    -- `h=dd;` stores garbage, and a call through `h` jumps to it (a
+    SIGSEGV on x86_64). `&dd`, and the bare name of a function of any other
+    return type, give the address.
 - ✅ A written **language specification v0** — [`LANGUAGE.md`](LANGUAGE.md)
   defines the current preprocessor and lexical rules, prefix type grammar,
   target data models, declarations, functions and methods, control flow,
@@ -1089,7 +1124,8 @@ What turns a teaching compiler into something you'd build a project with:
       covers `tsh_spawn` on every backend; `[15]` reads a program's output
       off the user screen (`screen.py --alt`), passes quoted arguments, and
       stops a spinning program with a real Ctrl-C (`ptyrun.py ctty`). Not
-      yet: case-insensitive search; incremental project builds (IDE.md §7).
+      yet: case-insensitive search; a key for Redo; incremental project
+      builds (IDE.md §7.1).
     - ✅ **Phase 2 slice 2a: the gdb/MI parser and a gdb session**
       (2026-11), the debugger's plumbing below its UI. `mi.e` parses gdb's
       machine-interface records into tuples and lists walked by dotted
@@ -1104,7 +1140,9 @@ What turns a teaching compiler into something you'd build a project with:
       there too). Every child the shim starts now gets SIGPIPE's default
       back. Every wait runs against a monotonic clock (`tsh_clock`; a
       review found the first version counting records, not time). Next:
-      slice 2b, breakpoints and stepping in the editor (IDE.md §7).
+      slice 2b, breakpoints and stepping in the editor, then 2c, the watch
+      and call-stack windows; IDE.md §7.1 lists all the IDE's outstanding
+      work.
 - 💭 Module/namespace system; package layout
 - ✅ Robustness: the original compiler can loop or corrupt memory on malformed
   input — add limits / graceful errors. Fixed so far: non-constant array

@@ -132,10 +132,12 @@ and other languages" reduces mostly to configuration.
   loaded at runtime (`TURBO.HLP` style) — remains worthwhile for other
   reasons, but it is no longer forced.
 - **No internal linkage** — 15+ units share one namespace; keep the
-  `grep_`/`sort_` prefix discipline.
+  `grep_`/`sort_` prefix discipline. (`static` for file-private names is
+  now planned in ROADMAP.md M6.)
 - **Indirect calls return `int` only** — handler tables fit today; a
   pointer-returning handler would extend the typed-return story to indirect
-  calls (a natural future language item).
+  calls (a natural future language item, now planned in ROADMAP.md M6 as
+  typed indirect calls).
 - ~~158-byte source lines, 6000-byte macro pool~~ — raised (2026-10):
   lines hold 1023 bytes and lpp1's macro table grows on demand.
 
@@ -352,9 +354,51 @@ Found while writing slice 1a, both worth knowing before phase 1 continues:
    - **Next**: slice 2b, the debugger in the editor -- the breakpoint
      margin (Ctrl-F8), F7/F8/F4 and the execution line, the program's
      terminal as a console pane; then 2c, the watch and call-stack windows.
+     §7.1 lists everything outstanding.
 4. **Phase 3**: overlapping/resizable windows, language profiles, help
    viewer from external files.
 5. **Phase 4 (optional)**: native ptrace backend, x86_64 first.
+
+### 7.1 Outstanding work
+
+Everything this plan still calls for, roughly in the order it would be
+built, with where each item's design is:
+
+- **Slice 2b: the debugger in the editor.**
+  - The breakpoint margin: Ctrl-F8 toggles a breakpoint on the cursor line
+    (`-break-insert` / `-break-delete`).
+  - F7 step into, F8 step over, F4 run to cursor (`-exec-step`,
+    `-exec-next`, `-exec-until`), and Ctrl-F9 running or continuing the
+    program under gdb (`-exec-run` / `-exec-continue`).
+  - The execution line, highlighted where the program stopped.
+  - The program's terminal as a console pane.
+
+  The event loop then waits on the keyboard, gdb's records, the program's
+  terminal, child status and resizes at once (§4). Without gdb the IDE must
+  stay a full editor and builder (§8).
+- **Slice 2c: the watch and call-stack windows** (`-var-create` and
+  `-data-evaluate-expression`; `-stack-list-frames`).
+- **Left from phase 1** (slice 1c's "Not yet"):
+  - Case-insensitive search.
+  - A key for Redo, which is only on the Edit menu: Turbo's
+    Shift-Alt-Backspace looks like Alt-Backspace in common terminals.
+  - Incremental project builds. F9 rebuilds every unit, where Turbo's Make
+    compared file times; this needs a compile per unit (the driver's `-c`)
+    and a time check, since the driver has no incremental mode.
+- **Phase 3:**
+  - Overlapping, resizable windows; the editor has one window today.
+  - Language profiles (§5): a build-command template, an error pattern,
+    and a keyword table for syntax highlighting, which the editor does not
+    do yet.
+  - A help viewer that reads its text from external files (§6).
+- **An ASCII-border mode** for terminals without line drawing (§2, §8).
+  No phase has it yet.
+- **Phase 4 (optional): a native ptrace debugger**, x86_64 first (§4).
+- **Language items the IDE wants**, planned in ROADMAP.md M6:
+  - `static`, for names private to a unit (§6, "No internal linkage").
+  - Typed indirect calls, for handlers that return pointers (§6).
+  - Conditional preprocessing, so that headers can carry include guards:
+    today a unit that includes `gdb.he` must not also include `mi.he`.
 
 ## 8. Risks
 
