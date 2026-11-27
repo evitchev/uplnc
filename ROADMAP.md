@@ -980,18 +980,30 @@ What turns a teaching compiler into something you'd build a project with:
     code*: this also needs a predefined name for each target, which lpp1
     does not have (it could come from the driver's `-march`). Today lpp1
     passes the four directives through, and langc rejects each as a wrong
-    top-level declaration. The stage-0 transpiler hands directives to C's
-    preprocessor unchanged, so it needs no change as long as the meaning
-    stays C's.
+    top-level declaration. Stage 0 is the harder part (found in review).
+    The transpiler hands directives to C's preprocessor unchanged, but
+    parses and infers types from everything around them first, both
+    branches included. So an inactive branch can change the translation:
+    with `USEINT` defined, an `#ifdef USEINT` branch whose `f` returns an
+    integer and an `#else` branch whose `f` returns a pointer still give
+    `void * f()`. A directive inside a `struct` is a syntax error. Stage 0
+    translates only `src/`, so the plan must pick one of three: the
+    transpiler selects the active branches before it parses; it learns to
+    parse and infer around conditionals; or `src/` keeps to a subset it is
+    shown to handle (possibly none).
   - ⏳ **`static` for file-private names** — internal linkage for top-level
     functions and variables. Every top-level name is global today, so units
     keep apart by prefixes: five IDE units each have a private
     string-length helper, under five names (`strlen2`, `mnstrlen`, `bmlen`,
-    `gdlen`, `milen`). The code side is small: a `static` name gets no
-    `.globl` and no DWARF `DW_AT_external`, and two units may then each
-    define one of the same name. `static` is a syntax error today ("wrong
-    declaration- top level"). C's other `static`, a local that keeps its
-    value between calls, is a separate question.
+    `gdlen`, `milen`). `static` is a syntax error today ("wrong
+    declaration- top level"). A `static` function or initialized variable
+    needs only to lose its `.globl` and its DWARF `DW_AT_external`. An
+    uninitialized variable is another matter (found in review): it is a
+    common symbol (`.comm`), global without any `.globl`, so two units that
+    each declare `var int:a;` share one `a` today. A `static` one needs
+    `.local` before its `.comm`, which on x86_64 gave two units an `a`
+    each, or a `.bss` slot of its own. C's other `static`, a local that
+    keeps its value between calls, is a separate question.
   - ⏳ **Typed indirect calls** — an indirect call returns `int` and takes
     only integer and pointer arguments (LANGUAGE.md §9.2). A pointer result
     works once stored in a pointer variable (`p=f(0);`) but not in place
