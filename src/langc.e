@@ -3600,12 +3600,15 @@ func inittgt_ppc64()
   target.nargreg=8;    /* r3..r10; FP args travel as raw bits in these (the
                           variadic convention -- what printf reads), so 8 is
                           needed just like on riscv/mips */
-  target.nsavereg=3;   /* RG_B/RG_C/RG_E are r26/r27/r28, distinct from the
-                          r11/r12 address/immediate scratch */
+  target.nsavereg=3;   /* RG_B/RG_C/RG_E are r8/r9/r10: caller-saved (csrsave=0),
+                          clear of the r11/r12 scratch and of r13 (TLS) */
   target.directop=1;   /* op lowerings read the 2nd operand via r2nd() */
-  target.nlocalreg=4;  /* r21..r24 (dead in a leaf after the entry spill):
-                          leaf promotion */
-  target.nnonleafreg=2;/* r29/r30 (r31 wired but unused, see arm64 note) */
+  target.nlocalreg=3;  /* r5..r7 (dead arg regs in a leaf, caller-saved):
+                          leaf promotion. Only 3 -- the free caller-saved pool
+                          is r5..r10 and the regspill saves take r8..r10; a
+                          4th promotion register would not fit (arm64 precedent:
+                          unused promotions measured as static cost, no win) */
+  target.nnonleafreg=2;/* r29/r30 (r31 is the frame pointer, unused for promotion) */
 }
 func printlab(label:int)
 {

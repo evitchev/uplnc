@@ -1,7 +1,9 @@
 # PPC64LE Backend — Implementation Plan
 
 Status: steps 1–2 done and committed (916598d on branch `ppc64-backend`);
-probes 1a/1b done (section 5); steps 3–7 pending.
+probes 1a/1b done (section 5); cg-dispatch done (codegen.e dispatch branch +
+regnames + dwpromreg + langc.e register fix, see section 3 REVISED); steps
+4–7 pending (helpers + cd_write_ppc64 emitter, build driver, smoke, tests).
 This document is the single source of truth for the ppc64le backend work. Every
 anchor point below is pinned by file and line number so the next session can
 write code without re-reading the tree.
@@ -13,13 +15,23 @@ Done and verified intact via `git diff`:
 - `src/codegen.he`: `ARCH_PPC64 5` constant; starget field comments updated.
 - `src/langc.e`:
   - `-march=ppc64le` option in `parseopt()` (sets `archsel=ARCH_PPC64`).
-  - `inittgt_ppc64()` at lines 3593–3609: wordsize 8, stackslot 16, nargreg 8,
-    nsavereg 3, directop 1, nlocalreg 4, nnonleafreg 2, csrsave 0.
+  - `inittgt_ppc64()` at lines 3593–3612: wordsize 8, stackslot 16, nargreg 8,
+    nsavereg 3, directop 1, nlocalreg 3 (REVISED session 12 — was 4),
+    nnonleafreg 2, csrsave 0.
   - `inittarget()` dispatches to it (line ~3486).
   - FP-arg path guard in `ct_FUNC()` (~line 5070) excludes `ARCH_PPC64` — FP
     args travel as raw bits in the integer arg registers (variadic convention).
+- `src/codegen.e` (session 12, uncommitted at time of writing):
+  - `cd_write()` dispatch: `else if(target.arch==ARCH_PPC64)cd_write_ppc64(this);`
+    before the i386 fallback (~line 823).
+  - `regnames` init: `ARCH_PPC64` branch in `icodegen()` — r3/r4 acc+operand,
+    r8/r9/r10 saves, r5/r6/r7 leaf promotes, r29/r30 non-leaf promotes.
+  - `dwpromreg()`: RG_N0+i -> 29+i, RG_L0+i -> 5+i.
+  - NOTE: `cd_write_ppc64()` itself does not exist yet — the tree will not
+    link until the emitter (next step) lands. The dispatch branch is staged
+    together with the emitter commit.
 
-Not yet touched: `src/codegen.e`, `src/langdrv.pl`, test/CI scripts.
+Not yet touched: `src/langdrv.pl`, test/CI scripts.
 
 ## 2. Verified ABI facts (from ~60 hand-asm probes under qemu-ppc64le 8.2.2)
 
@@ -65,8 +77,13 @@ pruned after 24h — the essentials are restated here):
 - Callee-saved GPRs: r14–r31. Caller-saved: r0, r6–r13. FP callee-saved:
   f14–f31.
 - `fdiv` (not `fdivd`) for double-precision division.
-- `div`/`divd`: quotient lands in r11, remainder in r9 — both must be moved
-  to the accumulator explicitly.
+- `div`/`divd`: REVISED (session 12, gcc -S + run-verified): `divd RT,RA,RB`
+  writes the QUOTIENT to RT only — there is NO hardware remainder register.
+  gcc computes the remainder as `divd rT,RA,RB; mulld rT,rT,RB; subf rRem,rT,RA`.
+  The old "quotient lands in r11, remainder in r9" claim was wrong; r9 is free.
+  CD_DIV2REGS = `divd 3,3,4` (quotient straight to the accumulator).
+  CD_MOD2REGS = `divd 11,3,4; mulld 11,11,4; subf 3,11,3` (r11 = scratch).
+  Unsigned: `divdu` with the same shapes.
 - Hand-asm `main` calling `bl printf` failed silently in early probes — but
   session 8 RESOLVED this: the cause was a missing/mis-anchored TOC pair (or
   `mflr 12` breaking the relaxation), NOT a fundamental PLT/iplt problem. With
@@ -80,8 +97,8 @@ pruned after 24h — the essentials are restated here):
 |-------------------------|----------|-----------------------------------------|
 | accumulator (RG_A)      | r3       | dead at marshal/call points (IR guarantee, same as arm64 x0) |
 | 2nd operand (RG_D)      | r4       |                                         |
-| regspill saves (RG_B/C/E)| r26/r27/r28 | caller-saved, so csrsave=0 works   |
-| leaf promotes (RG_L0..L3)| r21..r24 |                                         |
+| regspill saves (RG_B/C/E)| r8/r9/r10 | caller-saved, so csrsave=0 works; clear of r11/r12 scratch and r13 (TLS) |
+| leaf promotes (RG_L0..L2)| r5..r7   | dead arg regs, caller-saved, no save/restore in a leaf. Only THREE: the free caller-saved pool is r5..r10 and the saves take r8..r10 (arm64 precedent: unused promotions = static cost, no win) |
 | non-leaf saves (RG_N0/N1)| r29/r30  | r31 is the frame pointer, unused for promotion |
 | address/immediate scratch| r11      | like MIPS $12                           |
 | second scratch          | r12      | like MIPS $13; free after prologue      |
@@ -95,7 +112,27 @@ FP registers: accumulator f1 (also the ELFv2 double return register, so
 scratch f4. Mirrors the MIPS $f0/$f2/$f4 split.
 
 DWARF register numbers for `dwpromreg()`: RG_N0+i -> 29+i (r29/r30),
-RG_L0+i -> 21+i (r21..r24).
+RG_L0+i -> 5+i (r5..r7). All below 32, so the one-byte DW_OP_reg0+n form works.
+
+### REVISED (session 12): register-class audit caught two ABI violations
+
+The original table assigned RG_B/C/E = r26/r27/r28 and RG_L0..L3 = r21..r24.
+Both are CALLEE-saved (ELFv2: r14-r31), but:
+- codegen.e leaf promotion does NO save/restore for RG_L (verified: RG_L appears
+  only in regnames/dwpromreg, never in STKENTER/LEAVE), and codegen.he's
+  contract says RG_L must be caller-saved ("no save/restore needed").
+- csrsave=0 means RG_B/C/E are treated as caller-saved (no SAVECSR/RESTCSR).
+Using callee-saved registers in either role clobbers the caller's copies —
+an ABI violation. gcc -S probes (freereg.c, csrtest.c) confirmed gcc treats
+r21-r30 as callee-saved.
+
+Correct allocation (mirrors the MIPS model — RG_L = dead arg regs):
+- Free caller-saved pool: r5..r10 (six registers; r3/r4 are RG_A/RG_D,
+  r11/r12 scratch, r13 TLS/glibc, r0 literal zero).
+- RG_B/C/E = r8/r9/r10 (saves), RG_L0..L2 = r5/r6/r7 (leaf promotes).
+  3+4 = 7 > 6, so nlocalreg drops to 3 (langc.e inittgt_ppc64 updated).
+- RG_N0/N1 = r29/r30 unchanged (callee-saved, saved by STKENTER/LEAVE).
+- r9 IS free: the old "remainder lands in r9" claim was wrong (see below).
 
 ### Key decision (REVISED after probes): TOC setup IS in the prologue
 
@@ -167,9 +204,10 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 - CD_SARGINT: store arg register -> slot. CD_MARSHAL: load stack slots ->
   r3+i at i*stackslot offsets.
 - Arithmetic: `add`/`addi`, `sub`, `and`, `or`, `xor`, `mulld` (CD_MUL2REGS —
-  UPLNC int is 64-bit), `divd`/`modd` via the r11/r9 move quirk; unsigned
-  div/mod via `divdu` (qemu 8.2.2 defaults to power10 — verify at build time,
-  else fall back to the shift-subtract algorithm).
+  UPLNC int is 64-bit), `divd` (quotient -> RT; NO hardware remainder — gcc
+  computes r = a - (a/b)*b via `mulld`+`subf`, verified -O1/-O2 + run under
+  qemu); unsigned div/mod via `divdu` (qemu 8.2.2 defaults to power10 — verify
+  at build time, else fall back to the shift-subtract algorithm).
 - Shifts: variable count in r2nd -> `sldd`/`srad`/`srdd`; constant ->
   `sldi`/`srai`/`sradi`-family as appropriate.
 - Compares — probe 1a RESOLVED, use isel (NOT mfocrf):
@@ -209,7 +247,8 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 - CD_RET: `blr` + cfi restore_state. CD_MOVAD: `mr r4, r3`. CD_MOVR:
   `mr dst, src`. CD_IGNORE: nothing. CD_INCREG/CD_DECREG: `addi`.
 - CD_MULREG: k==0 -> `li r3,0`; power of 2 -> `sldi`; else `li r11,k`+`mulld`.
-- CD_DIVCONST: power of 2 -> `srad`; else `li r11,k` + `divd` + `mr r3,r11`.
+- CD_DIVCONST: power of 2 -> `srad`; else `li r11,k` + `divd r3,r3,r11`
+  (quotient goes straight to RT=r3; no move needed — REVISED session 12).
 - FP ops: FADD/FSUB/FMUL/FDIV -> `fadd/fsub/fmul/fdiv f1, f2, f1` (left is
   f2, right is f1 — same operand order as MIPS). FNEG -> `fneg f1,f1`.
   FINC/FDEC -> `faddi/fsubi f1, f1, 1.0`.

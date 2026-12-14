@@ -734,6 +734,7 @@ func dwpromreg(r:int)
     if(target.arch==ARCH_ARM64)return 19+i;
     if(target.arch==ARCH_RISCV){if(i)return 17+i;return 9;}
     if(target.arch==ARCH_MIPS)return 16+i;
+    if(target.arch==ARCH_PPC64)return 29+i;   /* r29/r30 */
     return 0-1;
   }
   if(r>=RG_L0)
@@ -743,6 +744,7 @@ func dwpromreg(r:int)
     if(target.arch==ARCH_ARM64)return 11+i;
     if(target.arch==ARCH_RISCV){if(i==3)return 17;return 29+i;}
     if(target.arch==ARCH_MIPS)return 8+i;
+    if(target.arch==ARCH_PPC64)return 5+i;   /* r5..r7: leaf promotion regs */
   }
   return 0-1;
 }
@@ -818,6 +820,7 @@ func cd_write(*scode:this)
   else if(target.arch==ARCH_ARM64)cd_write_arm64(this);
   else if(target.arch==ARCH_RISCV)cd_write_riscv(this);
   else if(target.arch==ARCH_MIPS)cd_write_mips(this);
+  else if(target.arch==ARCH_PPC64)cd_write_ppc64(this);
   else cd_write_i386(this);
 }
 /* System V AMD64 integer/pointer argument registers, in order. */
@@ -2414,6 +2417,14 @@ func cd_write_mips(*scode:this)
   else
   {fprintf(stderr,"%d ",this->code);error("unknown opcode (mips)");}
 }
+/* ppc64le emitter. STUB: the dispatch branch and register model landed first;
+   the full opcode lowering (cd_write_ppc64) is the next step. Until then any
+   attempt to emit ppc64 code stops here with a clear error rather than failing
+   to link. Mirrors the shape of the sibling writers so the real body drops in. */
+func cd_write_ppc64(*scode:this)
+{
+  error("ppc64: backend not implemented yet (emitter is the next step)");
+}
 func cd_write_i386(*scode:this)
 {
   if(this->code==CD_ZCALL)
@@ -4008,6 +4019,29 @@ func icodegen()
     regnames[RG_N1]="$17";
     regnames[RG_N2]="$18";
     regnames[RG_N3]="$19";
+  }
+  else if(target.arch==ARCH_PPC64)
+  {
+    /* r3 = accumulator (RG_A), r4 = 2nd operand (RG_D); r8/r9/r10 = the
+       regspill saves (RG_B/RG_C/RG_E) -- caller-saved, clear of the r11/r12
+       scratch (the helpers hardcode those) and of r13 (TLS, glibc-owned).
+       r5/r6/r7 = leaf promotion: dead arg registers, caller-saved, no
+       save/restore needed in a leaf (nlocalreg=3; the 4th would not fit --
+       r5..r10 is the whole free caller-saved pool and the saves take three).
+       r29/r30 = non-leaf promotion: callee-saved, saved/restored by
+       CD_STKENTER/LEAVE in their frame slots. r31 is the frame pointer. */
+    regnames[RG_A]="3";
+    regnames[RG_B]="8";
+    regnames[RG_C]="9";
+    regnames[RG_D]="4";
+    regnames[RG_E]="10";
+    regnames[RG_L0]="5";     /* promoted locals (leaf): free caller-saved */
+    regnames[RG_L1]="6";     /* (dead arg regs after the entry spill) */
+    regnames[RG_L2]="7";
+    regnames[RG_N0]="29";    /* promoted locals (non-leaf): callee-saved */
+    regnames[RG_N1]="30";
+    regnames[RG_N2]="31";    /* wired but unused, see arm64 note */
+    regnames[RG_N3]="31";
   }
   else if(target.arch==ARCH_X86_64)
   {
