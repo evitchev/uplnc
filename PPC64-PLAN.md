@@ -1,6 +1,7 @@
 # PPC64LE Backend — Implementation Plan
 
-Status: steps 1–2 done (uncommitted on branch `ppc64-backend`); steps 3–7 pending.
+Status: steps 1–2 done and committed (916598d on branch `ppc64-backend`);
+probes 1a/1b done (section 5); steps 3–7 pending.
 This document is the single source of truth for the ppc64le backend work. Every
 anchor point below is pinned by file and line number so the next session can
 write code without re-reading the tree.
@@ -31,30 +32,33 @@ pruned after 24h — the essentials are restated here):
   (or the 4-instruction absolute sequence below).
 - `r0` as a source register reads as literal zero; never use it as a dest in
   generated code.
-- 64-bit absolute address (static non-PIC), verified working:
-      lis   reg, sym@highest
-      oris  reg, reg, sym@higher
-      oris  reg, reg, sym@h
-      ori   reg, reg, sym@l        (or addi for the low 16 bits)
-  `.LF` labels work with these modifiers in `.rodata` (verified in ldt2.s).
-  Labels used with absolute addressing must NOT have a leading dot beyond the
-  standard `.L` prefix convention the compiler already uses.
-- Prologue (r31 = r1 frame model, verified):
+- 64-bit absolute address (static non-PIC), verified working (p19.s):
+      addis  reg, 0, sym@highest
+      addi   reg, reg, sym@higher
+      sldi   reg, reg, 16
+      addi   reg, reg, sym@h
+      sldi   reg, reg, 16
+      addi   reg, reg, sym@l
+  (addis with r0 base acts as li for @highest; only @highest/@higher/@h/@l
+  are valid modifiers). `.LF` labels work with these modifiers in `.rodata`
+  (verified in ldt2.s). Labels used with absolute addressing must NOT have a
+  leading dot beyond the standard `.L` prefix convention the compiler uses;
+  `.L`-prefixed labels can confuse relaxation/relocation (rtp2.s).
+- Prologue (r31 = r1 frame model, tocT.s verified — see section 3 for the
+  TOC-pair requirement and the exact sequence):
       mflr  0
       std   0, 16(1)
       std   31, -8(1)
       stdu  1, -FRAME(1)
       mr    31, 1
-- Epilogue (verified):
+- Epilogue (verified as a unit, tocT.s — exact order matters, see section 3):
       addi  1, 31, FRAME
       ld    0, 16(1)
       mtlr  0
       ld    31, -8(1)
       blr
-  NOTE: confirm the exact order against ppc64-abi-verified.md / a quick qemu
-  test before committing — the save slot for r31 is written before `stdu`,
-  so it lives relative to the OLD r1; the epilogue above was probe-verified
-  as a unit.
+  The r31 save slot is written before `stdu`, so it lives relative to the OLD
+  r1; the epilogue restores r1 first, then reads both slots from the entry r1.
 - Integer args r3–r10 (8), return r3. FP args f1–f13, FP return f1.
 - Varargs: r11 = overflow save-area pointer (caller side); GCC saves the
   variadic tail to positive offsets from r1 (verified va1.s/va3.s).
@@ -63,12 +67,12 @@ pruned after 24h — the essentials are restated here):
 - `fdiv` (not `fdivd`) for double-precision division.
 - `div`/`divd`: quotient lands in r11, remainder in r9 — both must be moved
   to the accumulator explicitly.
-- Hand-asm `main` calling `bl printf` fails silently (glibc static PLT/iplt
-  resolution). Pure C programs work fine (h.c/h3.c/h4.c/h5.c all print
-  correctly under qemu-ppc64le-static). C `main` calling hand-asm functions
-  works fine. CONCLUSION: irrelevant to the backend — compiler .s files are
-  assembled and linked by the same gcc exactly like the working h5.c. Do NOT
-  probe this again.
+- Hand-asm `main` calling `bl printf` failed silently in early probes — but
+  session 8 RESOLVED this: the cause was a missing/mis-anchored TOC pair (or
+  `mflr 12` breaking the relaxation), NOT a fundamental PLT/iplt problem. With
+  the TOC pair anchored at the function label (section 3), tocT.s calls printf
+  fine under qemu. So the backend's TOC setup is exactly the fix; compiler .s
+  output will call libc correctly. Do NOT re-probe the printf issue.
 
 ## 3. Register allocation (decided)
 
@@ -81,7 +85,7 @@ pruned after 24h — the essentials are restated here):
 | non-leaf saves (RG_N0/N1)| r29/r30  | r31 is the frame pointer, unused for promotion |
 | address/immediate scratch| r11      | like MIPS $12                           |
 | second scratch          | r12      | like MIPS $13; free after prologue      |
-| TOC pointer             | r2       | NOT set up (see decision below)         |
+| TOC pointer             | r2       | set by the prologue TOC pair (section 3) |
 | stack pointer           | r1       |                                         |
 | frame pointer           | r31      | = r1 after `stdu`; locals at negative offsets |
 | literal zero (source)   | r0       | never written                           |
@@ -93,14 +97,41 @@ scratch f4. Mirrors the MIPS $f0/$f2/$f4 split.
 DWARF register numbers for `dwpromreg()`: RG_N0+i -> 29+i (r29/r30),
 RG_L0+i -> 21+i (r21..r24).
 
-### Key decision: no TOC setup in the prologue
+### Key decision (REVISED after probes): TOC setup IS in the prologue
 
-The link is static non-PIC (`-static -no-pie`), all calls are direct `bl`,
-and `.rodata`/string-literal access uses absolute `@highest...` addressing.
-glibc callees set up their own r2. The hand-asm printf failures were a PLT/
-iplt resolution artifact of hand-written mains, not something compiler output
-hits (h5.c proves the link path works). Add TOC setup only if a smoke test
-shows a glibc callee misbehaving.
+The earlier "no TOC setup" decision was wrong. Scratch-note session 8 verified
+(tocT.s, FULL WIN under qemu): the working prologue emits gcc's TOC pair FIRST,
+anchored at the function label (offset 0):
+
+    funcname:
+        addis 2,12,.TOC.-funcname@ha     # MUST be first, anchor at offset 0
+        addi  2,2,.TOC.-funcname@l
+        mflr  0
+        std   0,16(1)
+        std   31,-8(1)
+        stdu  1,-FRAME(1)
+        mr    31,1
+
+The linker relaxes the pair into an absolute `lis/addi` of .TOC. exactly when
+the anchor is at function offset 0 with base r12 — so r2 is correct regardless
+of the runtime value of r12, and libc calls (printf) work. NEVER emit
+`mflr 12` (breaks the relaxation; verified segfault). gcc anchors at a local
+`.LCFn` label; using the function symbol works identically (tocT proof).
+
+Consequence for cd_write: the function label must be emitted immediately
+before the CD_STKENTER code, and the TOC pair references it. dofunc already
+emits `name:` before zenter()/STKENTER (langc.e ~line 2030), so the label is
+available — cd_write_ppc64 needs the current function name to build
+`.TOC.-<name>@ha/@l`. Check how cd_write_mips/arm64 access the function name
+at STKENTER time (likely a global or the scode arg) and mirror it.
+
+Epilogue (verified, exact order):
+
+    addi  1,31,FRAME
+    ld    0,16(1)
+    mtlr  0
+    ld    31,-8(1)
+    blr
 
 ## 4. codegen.e changes (TODO items 3+4)
 
@@ -141,20 +172,24 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
   else fall back to the shift-subtract algorithm).
 - Shifts: variable count in r2nd -> `sldd`/`srad`/`srdd`; constant ->
   `sldi`/`srai`/`sradi`-family as appropriate.
-- Compares (no setcc on ppc64): `cmpd r2nd, r3` sets cr0 lt/gt/eq; then
-  `li r11, 1` + `mfocrf r12, <mask>` of the right cr0 field + `andi`/`xori`
-  for the inverse cases. THE MASK IS PROBE 1a BELOW. EQ/NE/LNOT use the same
-  machinery (LNOT = cr0.eq field).
+- Compares — probe 1a RESOLVED, use isel (NOT mfocrf):
+  `li r11,<0|1>; li r12,<1|0>; cmpd 0, r2nd, r3; isel r3, r12, r11, BO` with
+  BO: lt=0, gt=1, eq=2; unsigned uses `cmpld` (eq is sign-agnostic: cmpd);
+  negated forms swap the li values (rT=0, rC=1), same BO. LNOT = eq-shape
+  inverted. See section 1a for the exact gcc-verified shapes.
 - CD_BNOT: `not r3, r3`. CD_NEG: `neg r3, r3`.
 - CD_BYTECONV: `sldi 56` + `sradi 56` (signed) or `sldi`+`sradi`... signed
   uses arithmetic rotate-in for sign extension; unsigned uses `sradi`->`srdi`
   (confirm mnemonic at write time: `sradi` is rotate, the arithmetic right
   shift is `srad`).
-- CD_STKENTER (the critical one): the verified prologue above, with
-  FRAME = 16 + prom_shift reservation + prom_nreg*8 (+16 for the FP temp
-  slot if F2I needs one — decide at write time), rounded to 16. Then save
-  r29+i at prom_shift+i*8 with CFI offset rules, mirroring the MIPS/arm64
-  CFI shape (def_cfa_offset, offset rules, def_cfa_register 31).
+- CD_STKENTER (the critical one): the section-3 prologue — TOC pair anchored
+  at the function label FIRST (needs the current function name at STKENTER
+  time; dofunc emits `name:` right before, mirror how MIPS/arm64 get it),
+  then mflr/std/std/stdu/mr. FRAME = 16 + prom_shift reservation +
+  prom_nreg*8 (+16 for the FP temp slot if F2I needs one — decide at write
+  time), rounded to 16, minimum 48. Then save r29+i at prom_shift+i*8 with
+  CFI offset rules, mirroring the MIPS/arm64 CFI shape (def_cfa_offset,
+  offset rules, def_cfa_register 31).
 - CD_STKLEAVE: restore r29+i, then the verified epilogue, CFI
   remember_state/restore_state/def_cfa like MIPS.
 - CD_PUSH/CD_POP: 16-byte slots (`stdu r1,-16(r1); std r3,0(r1)` /
@@ -177,30 +212,80 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 - CD_DIVCONST: power of 2 -> `srad`; else `li r11,k` + `divd` + `mr r3,r11`.
 - FP ops: FADD/FSUB/FMUL/FDIV -> `fadd/fsub/fmul/fdiv f1, f2, f1` (left is
   f2, right is f1 — same operand order as MIPS). FNEG -> `fneg f1,f1`.
-  FINC/FDEC -> `faddi/fsubi f1, f1, 1.0`. F2I -> the GCC sequence from
-  probe 1b (`fctiwz` + store + load, or whatever gcc emits). I2F/I2F1/U2F/
-  U2F1 -> the GCC int<->double sequence from probe 1b / ppc64u2f.
+  FINC/FDEC -> `faddi/fsubi f1, f1, 1.0`.
+  F2I -> probe 1b: `fctidz f0, f1; mfvsrd r3, f0` (trunc toward zero).
+  I2F/I2F1 -> probe 1b: `mtvsrd f1, r3; fcfid f1, f1`. U2F/U2F1 ->
+  `mtvsrd f1, r3; fcfidu f1, f1` (hardware unsigned convert — no ppc64u2f
+  shift dance needed; keep ppc64u2f only if the IR's U2F semantics differ).
   FLDLIT -> absolute-address `.LF<arg>` into r11 then `lfd f1, 0(r11)`.
   FLDLOC/FSTLOC/FLDLOCS/FSTLOCS -> r31-relative `lfd/stfd` (doubles),
-  `lfs/stfs` + widen/narrow (floats) per probe 1b. FLDGLB/FSTGLB/FLDGLBS/
-  FSTGLBS -> `gaddr_ppc64` then the same. FPUSH/FPOP -> 16-byte slots with
-  `stfd/lfd` (or `stfs/lfs` for the single variants — check which opcodes
-  carry singles). FLBR/FLBRS/FSTBR2/FSTBR2S -> through the pointer in r3/r4.
-  FCMP -> `fcmp` + the cr machinery from probe 1a (unordered handled like
-  MIPS movt/movf semantics — match the existing FCMP contract: result 0/1
-  in the int accumulator). FBOOL -> compare against 0.0.
+  `lfs/stfs` + `frsp` (double->float) / plain reinterpret (float->double,
+  probe 1b: f2d is a no-op) per the target type of each opcode.
+  FLDGLB/FSTGLB/FLDGLBS/FSTGLBS -> `gaddr_ppc64` then the same.
+  FPUSH/FPOP -> 16-byte slots with `stfd/lfd` (or `stfs/lfs` for the single
+  variants — check which opcodes carry singles). FLBR/FLBRS/FSTBR2/FSTBR2S ->
+  through the pointer in r3/r4.
+  FCMP -> probe 1a: `fcmpu 0, f2, f1; mfcr r11, 128; rlwinm r11, r11, N, 1`
+  (N: lt=1, gt=2, eq=3; fne = xori 1 after eq-shape; fle/fge pre-or with
+  `cror 2,0,2` / `cror 2,1,2`). Match the existing FCMP contract: result
+  0/1 in the int accumulator. FBOOL -> compare against 0.0.
 - The `(code>=CD_FLDLIT)&&(code<=CD_FSTBR2S)` unused-range error and the
   final unknown-opcode error, mirroring MIPS.
 
-## 5. Two probes before writing code (the only unknowns)
+## 5. Probes — DONE (both, results below)
 
-1a. mfocrf mask bits: assemble a test that does `cmpd`/`fcmp` then `mfocrf`
-    with masks 0x01..0x80 and prints which cr field each mask selects, so the
-    compare lowering can pin cr0.lt/gt/eq. One .s file, one qemu run.
-1b. `powerpc64le-linux-gnu-gcc -S -O0` on a test file with:
-    `(double)some_long`, `(long)some_double`, `(double)some_float`,
-    `(float)some_double` — copy the exact instruction sequences GCC emits
-    for int64<->double and float<->double conversions.
+### 1a. Compare lowering — RESOLVED: use cmpd/cmpld + isel, NOT mfocrf
+
+GCC (cross-gcc 13, -O2) does not use mfocrf for integer compares at all:
+
+    lt:   li 9,0; li 10,1; cmpd 0,3,4;  isel 3,10,9,0
+    gt:   li 9,0; li 10,1; cmpd 0,3,4;  isel 3,10,9,1
+    eq:   li 9,0; li 10,1; cmpd 0,3,4;  isel 3,10,9,2
+    le:   li 9,1;             cmpd 0,3,4; isel 3,0,9,1   (0 if GT else 1)
+    ge:   li 9,1;             cmpd 0,3,4; isel 3,0,9,0   (0 if LT else 1)
+    ne:   li 9,1;             cmpd 0,3,4; isel 3,0,9,2   (0 if EQ else 1)
+    ult:  li 9,0; li 10,1; cmpld 0,3,4; isel 3,10,9,0    (unsigned: cmpld)
+    ugt:  li 9,0; li 10,1; cmpld 0,3,4; isel 3,10,9,1
+    ueq:  li 9,0; li 10,1; cmpd 0,3,4;  isel 3,10,9,2    (eq: cmpd is fine)
+
+isel BO field: 0=LT, 1=GT, 2=EQ, tested against cr0 (the field written by
+`cmpd 0,...`). rA = (cond true) ? rT : rC. Negated forms keep li 9,1 as rC and
+swap which register is rT (0) — one universal shape per condition:
+
+    setcc(cond):  li r11, <0 or 1>; li r12, <1 or 0>; cmpd/cmpld 0, r2nd, r3;
+                  isel r3, r12, r11, BO     -- BO: lt=0, gt=1, eq=2
+                  (negated: rT=0, rC=1, same BO)
+
+FP compares (fcmpu 0,1,2 then extract cr0 bit):
+
+    fcmpu 0,f2,f1; mfcr r11,128; rlwinm r11,r11,N,1   -- N: lt=1, gt=2, eq=3
+    fne:  ...rlwinm r11,r11,3,1; xori r11,r11,1
+    fle:  cror 2,0,2  (or GT-bit into LT-bit); then eq-shape (rlwinm ...,3,1)
+    fge:  cror 2,1,2  (or LT-bit into GT-bit); then eq-shape
+
+Note the FP idiom uses mfcr+rlwinm (not mfocrf) — mfcr 128 pulls cr0's four
+bits into the low byte region, rlwinm N,1 picks the field bit. Both were
+verified under qemu-ppc64le 8.2.2 (mask6/mask4 probes + gcc -S cross-check).
+
+### 1b. Conversions — RESOLVED: VSX sequences, all verified running under qemu
+
+    i2d  (int64 -> double, signed):   mtvsrd f1,r3;  fcfid  f1,f1
+    i2du (uint64 -> double):          mtvsrd f1,r3;  fcfidu f1,f1
+    d2i  (double -> int64, trunc):    fctidz f0,f1; mfvsrd r3,f0
+    d2f  (double -> float):           frsp f1,f1
+    f2d  (float -> double):           no instruction — bit pattern already valid
+
+Verified at runtime (conv binary): i2d(1234567890123) exact, d2i(3.99)=3,
+d2i(-3.99)=-3 (trunc toward zero), i2du(2^64-1)=2^64, d2f/f2d round-trip ok.
+
+IMPORTANT: these are VSX instructions (POWER7+). qemu-ppc64le default cpu
+supports them; the CI job and any real hardware target must be power7 or
+newer. No fallback needed for the smoke test.
+
+Float-path note: langc.e rejects float parameters and float returns at the
+frontend ("use double"); floats are held as doubles internally. The d2f/f2d
+matters only for float-typed locals/globals (4-byte lfs/stfs + frsp) and
+`.float` pool literals.
 
 ## 6. Remaining steps after codegen.e
 
