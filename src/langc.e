@@ -400,6 +400,8 @@ func parseopt(argc:int,argv:**char)
     {archsel=ARCH_RISCV;}
     else if(strid(argv[i],"-march=mips64"))
     {archsel=ARCH_MIPS;}
+    else if(strid(argv[i],"-march=ppc64le"))
+    {archsel=ARCH_PPC64;}
     else if(*argv[i]=='-')
     {
       fprintf(stderr,"option:\n");
@@ -3481,6 +3483,7 @@ func inittarget()
   else if(archsel==ARCH_ARM64)inittgt_arm64();
   else if(archsel==ARCH_RISCV)inittgt_riscv();
   else if(archsel==ARCH_MIPS)inittarget_mips();
+  else if(archsel==ARCH_PPC64)inittgt_ppc64();
   else inittarget_i386();
 }
 /* ELF/GAS directives are shared by i386 and x86_64; only arch + word size
@@ -3586,6 +3589,23 @@ func inittarget_mips()
   target.directop=1;   /* op lowerings read the 2nd operand via r2nd() */
   target.nlocalreg=4;  /* $8..$11 ($a4..$a7, dead in a leaf): leaf promotion */
   target.nnonleafreg=2;/* $16/$17 ($18/$19 wired but unused, see arm64 note) */
+}
+func inittgt_ppc64()
+{
+  inittarget_elf();
+  target.arch=ARCH_PPC64;
+  target.wordsize=8;   /* PPC64 ELFv2 LP64: int==pointer==8 bytes (little-endian) */
+  target.stackslot=16; /* ELFv2 requires sp 16-byte aligned at every call boundary,
+                          so every operand-stack slot is 16 bytes like on arm64 */
+  target.nargreg=8;    /* r3..r10; FP args travel as raw bits in these (the
+                          variadic convention -- what printf reads), so 8 is
+                          needed just like on riscv/mips */
+  target.nsavereg=3;   /* RG_B/RG_C/RG_E are r26/r27/r28, distinct from the
+                          r11/r12 address/immediate scratch */
+  target.directop=1;   /* op lowerings read the 2nd operand via r2nd() */
+  target.nlocalreg=4;  /* r21..r24 (dead in a leaf after the entry spill):
+                          leaf promotion */
+  target.nnonleafreg=2;/* r29/r30 (r31 wired but unused, see arm64 note) */
 }
 func printlab(label:int)
 {
@@ -5036,18 +5056,19 @@ func ct_FUNC(node:*enode,lval:*elval)
          param); if the args overflow past the argument registers it would spill
          to the stack at an offset the callee does not expect -- reject cleanly. */
       if(structret&&(cnt>target.nargreg))error("a struct-returning call with this many arguments is not supported yet");
-      /* RISC-V and MIPS pass FP args as raw bits in the *integer* registers (the
-         variadic convention -- what printf reads), so they take the integer path
-         below; only x86_64/arm64 use the separate FP-register marshaling. A
-         struct-returning call always takes the integer path. A call to a KNOWN
-         VARIADIC function also takes it on x86_64/arm64: its FP args are all in
-         the variadic tail (FP named params are rejected at the definition), and
+      /* RISC-V, MIPS and PPC64 pass FP args as raw bits in the *integer*
+         registers (the variadic convention -- what printf reads), so they take
+         the integer path below; only x86_64/arm64 use the separate FP-register
+         marshaling. A struct-returning call always takes the integer path. A
+         call to a KNOWN VARIADIC function also takes it on x86_64/arm64: its
+         FP args are all in the variadic tail (FP named params are rejected at
+         the definition), and
          the callee's va-area spill only captures the integer registers -- so
          their raw bits travel in integer slots, fpush + the integer marshal.
          External C variadic interop is unchanged: without a `...` prototype the
          call cannot know, and keeps the plain SysV/AAPCS FP marshaling. */
       if((cfp>0)&&(!structret)&&(target.arch!=ARCH_RISCV)&&(target.arch!=ARCH_MIPS)
-      &&(!l->leaf.idx->isva))
+      &&(target.arch!=ARCH_PPC64)&&(!l->leaf.idx->isva))
       {
         /* FP marshaling: doubles -> %xmm0../d0.., ints/ptrs -> %rdi../x0..
            (slot offsets use stackslot: 8 on x86_64, 16 on arm64). On arm64 the

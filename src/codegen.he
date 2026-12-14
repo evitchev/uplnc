@@ -232,15 +232,16 @@ var extern int :Zsp;
 #define ARCH_ARM64  2
 #define ARCH_RISCV  3
 #define ARCH_MIPS   4
+#define ARCH_PPC64  5
 struct starget{
   int arch;             /* ARCH_* -- selects the lowering backend */
   *char label_prefix;   /* local label prefix, e.g. ".L"        */
   *char sym_prefix;     /* symbol prefix, e.g. "" on ELF, "_"   */
   int wordsize;         /* TARGET word size in bytes            */
   int nargreg;          /* integer argument registers (6 SysV/AAPCS-as-used,
-                           8 on riscv where FP args share them)             */
+                           8 on riscv/mips/ppc64 where FP args share them)    */
   int stackslot;        /* operand-stack push size: ==wordsize, but 16 on arm64
-                           (AArch64 sp must stay 16-byte aligned)            */
+                           and ppc64 (their sp must stay 16-byte aligned)      */
   int bigendian;        /* 1 on big-endian targets (mips64). A sub-word param
                            spilled as a full word has its low byte at the high
                            address, so char params shift offset by ws-size.   */
