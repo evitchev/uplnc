@@ -2583,7 +2583,9 @@ func cd_write_ppc64(*scode:this)
        register, and untouched by CD_MARSHAL. */
     ot("ld 11, ");outdec(this->arg);outstr("(1)");nl();
     ol("mtctr 11");
-    ol("bctr");
+    ol("bctrl");   /* bctr does NOT set LR -- the callee's mflr would then
+                      save the CALLER's stale return address and blr into the
+                      caller's caller. gcc emits bctrl here for the same reason. */
   }
   else if(this->code==CD_SPILLARGS)
   {
@@ -2726,8 +2728,10 @@ func cd_write_ppc64(*scode:this)
   else if(this->code==CD_LDN)
   {if(this->arg==0){ol("li 3, 0");if(regnames[this->reg]!="3")movins("mr ",regnames[this->reg],"3");}
     else loadimm_ppc64(regnames[this->reg],this->arg);}
-  else if(this->code==CD_LDNW)   /* wide literal: the assembler builds the value */
-  {ot("li ");outstr(regnames[this->reg]);outstr(", ");outstr(this->str);nl();}
+  else if(this->code==CD_LDNW)   /* wide literal: load the .LF<arg> .quad pool
+                                     entry -- gas `li` here takes only a 16-bit
+                                     immediate, unlike x86 movabsq / mips dli */
+  {gaddr_lab_ppc64("11",this->arg);ot("ld ");outstr(regnames[this->reg]);ot(", 0(11)");nl();}
   else if(this->code==CD_LDA)gaddr_ppc64(regnames[this->reg],this->str,this->arg);
   else if(this->code==CD_LEA)addimm_ppc64(regnames[this->reg],"31",this->arg);
   else if(this->code==CD_STOW)

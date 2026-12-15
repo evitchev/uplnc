@@ -5,7 +5,9 @@ probes 1a/1b done (section 5); cg-dispatch done (codegen.e dispatch branch +
 regnames + dwpromreg + langc.e register fix, see section 3 REVISED); steps
 4–6 DONE (full cd_write_ppc64 emitter, langdrv.pl toolchain branch, hello
 world + getchar + negative-number smoke tests pass under qemu-ppc64le-static;
-calc.e runs correctly after the frame-model fixes in section 8). Steps 7–10
+calc.e runs correctly after the frame-model fixes in section 8). The
+expected.txt suite passes 117/117 under qemu-ppc64le-static after the two
+fixes in section 9 (wide-literal pool load, bctrl for ICALL). Steps 7–10
 pending (run_tests section, fixpoint target, full suite, CI).
 This document is the single source of truth for the ppc64le backend work. Every
 anchor point below is pinned by file and line number so the next session can
@@ -205,7 +207,8 @@ Helpers to write (mirroring the MIPS helpers at lines 2132–2202):
 
 Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 
-- CD_ZCALL: `bl name`. CD_ICALL: `ld r11, arg(sp); mtctr r11; bctr`.
+- CD_ZCALL: `bl name`. CD_ICALL: `ld r11, arg(sp); mtctr r11; bctrl`
+  (bctrl NOT bctr — see section 9b).
 - CD_SPILLARGS: store r3+i -> prom_shift-(i+1)*8 (r31-relative).
 - CD_SARGINT: store arg register -> slot. CD_MARSHAL: load stack slots ->
   r3+i at i*stackslot offsets.
@@ -343,7 +346,9 @@ matters only for float-typed locals/globals (4-byte lfs/stfs + frsp) and
 - Build stage-0 and smoke-test (TODO 6): DONE — hello world, getchar,
   negative-number putd, and calc.e all run correctly under qemu-ppc64le-static.
 - transpiler/tests/run_tests.sh (TODO 7): add the ppc64le run-correctness
-  section mirroring the riscv/mips sections.
+  section mirroring the riscv/mips sections. The manual equivalent already
+  passes: expected.txt 117/117, driver exit codes, grep/sort/calc examples
+  all match x86_64 under qemu-ppc64le-static.
 - transpiler/fixpoint.sh (TODO 8): add the ppc64le self-host target.
 - Full suite + fixpoint on ppc64le; fix fallout (TODO 9).
 - CI (TODO 10): add a ppc64le job to .github/workflows/ci.yml pinned to
@@ -401,3 +406,44 @@ x2, ICALL) go through callpad().
 
 Run-verified: calc.e on ppc64le matches x86_64 output exactly on
 3+4 / 10*5 / 100/3 / 2.5+1.5 / -7+2 / 1+2*3 / (1+2)*3; full suite 920/0.
+
+## 9. Wide literals and indirect calls (fixes, run-verified)
+
+Two more codegen bugs surfaced once the emitter ran the full expected.txt
+suite and the examples; both are pinned here.
+
+### 9a. CD_LDNW: pool load, not `li` (codegen.e, CD_LDNW)
+
+The frontend routes every literal that does not fit a signed 32-bit value
+through `addwide()` into a `.LF<n>: .quad <value>` pool entry and emits
+CD_LDNW with `arg` = the pool index (langc.e `ct_ATOM`, the `dl==8 &&
+buf[2]>'7'` / `>7 digits` / `addwide` paths). The first ppc64 lowering
+emitted `li r3, <text>` — gas `li` takes only a 16-bit signed immediate, so
+initarr/initinfer/cint/llong_fp/llong_lit/compound_ll all failed to assemble.
+
+Fix (mirrors CD_FLDLIT): address the pool entry with the absolute-address
+sequence, then one load:
+
+    gaddr_lab_ppc64("11", this->arg)     # r11 = &.LF<arg>
+    ld r3, 0(r11)
+
+Unaligned pool access is safe on ppc64 (inittgt_elf sets strictalign=0; the
+.double pool entries of calc.e already proved it). Verified: all six programs
+now exit 42, expected.txt suite 117/117.
+
+### 9b. CD_ICALL: `bctrl`, not `bctr` (codegen.e, CD_ICALL)
+
+`bctr` branches to CTR WITHOUT setting LR. The callee's prologue `mflr 0`
+then saves the CALLER's stale LR (the caller's own return address), so the
+callee's `blr` lands in the caller's caller. gcc emits `bctrl` for indirect
+calls for exactly this reason (verified against cross-gcc -O0 -S).
+
+The bug was latent in the expected.txt suite because the fnptr tests
+`return f(k);` accidentally produced the right exit code: the callee returned
+into __libc_start_call_main with r3 = the callee's result, which exit() then
+used as main's status. Anything that continued after the ICALL (sort.e's
+merge loop, `return f(3,4)+2`) segfaulted or hung.
+
+Fix: `mtctr 11; bctrl`. Verified: icall/ic2/ic3 probes return correct
+values; examples/sort.e -f matches x86_64 output; full suite 920/0 and
+expected.txt 117/117 on ppc64le.
