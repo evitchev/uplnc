@@ -3,7 +3,10 @@
 Status: steps 1–2 done and committed (916598d on branch `ppc64-backend`);
 probes 1a/1b done (section 5); cg-dispatch done (codegen.e dispatch branch +
 regnames + dwpromreg + langc.e register fix, see section 3 REVISED); steps
-4–7 pending (helpers + cd_write_ppc64 emitter, build driver, smoke, tests).
+4–6 DONE (full cd_write_ppc64 emitter, langdrv.pl toolchain branch, hello
+world + getchar + negative-number smoke tests pass under qemu-ppc64le-static;
+calc.e runs correctly after the frame-model fixes in section 8). Steps 7–10
+pending (run_tests section, fixpoint target, full suite, CI).
 This document is the single source of truth for the ppc64le backend work. Every
 anchor point below is pinned by file and line number so the next session can
 write code without re-reading the tree.
@@ -81,9 +84,12 @@ pruned after 24h — the essentials are restated here):
   writes the QUOTIENT to RT only — there is NO hardware remainder register.
   gcc computes the remainder as `divd rT,RA,RB; mulld rT,rT,RB; subf rRem,rT,RA`.
   The old "quotient lands in r11, remainder in r9" claim was wrong; r9 is free.
-  CD_DIV2REGS = `divd 3,3,4` (quotient straight to the accumulator).
-  CD_MOD2REGS = `divd 11,3,4; mulld 11,11,4; subf 3,11,3` (r11 = scratch).
-  Unsigned: `divdu` with the same shapes.
+  CD_DIV2REGS = `divd 3,4,3` (left=r4/RG_D, right=r3/RG_A -> r3 = r4/r3).
+  CD_MOD2REGS = `divd 11,4,3; mulld 11,11,3; subf 3,11,4` (r11 = scratch;
+  r3 = r4 - (r4/r3)*r3 = left % right). REVISED session 13: the operand order
+  is left=r2nd=r4, right=acc=r3 (confirmed by x86_64/arm64/mips emitters and
+  run-verified under qemu) — the earlier `divd 3,3,4` had left/right swapped.
+  Unsigned: `divdu` with the same shapes (also run-verified).
 - Hand-asm `main` calling `bl printf` failed silently in early probes — but
   session 8 RESOLVED this: the cause was a missing/mis-anchored TOC pair (or
   `mflr 12` breaking the relaxation), NOT a fundamental PLT/iplt problem. With
@@ -249,8 +255,11 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 - CD_MULREG: k==0 -> `li r3,0`; power of 2 -> `sldi`; else `li r11,k`+`mulld`.
 - CD_DIVCONST: power of 2 -> `srad`; else `li r11,k` + `divd r3,r3,r11`
   (quotient goes straight to RT=r3; no move needed — REVISED session 12).
-- FP ops: FADD/FSUB/FMUL/FDIV -> `fadd/fsub/fmul/fdiv f1, f2, f1` (left is
-  f2, right is f1 — same operand order as MIPS). FNEG -> `fneg f1,f1`.
+- FP ops: FP operand order is left=f2, right=f1, result f1 (matches the FP
+  compare convention and MIPS). FADD/FMUL are commutative -> `fadd/fmul f1,
+  f2, f1`. FSUB is reversed-operand (fsub FRT,FRA,FRB = FRB-FRA) so for
+  left-right -> `fsub f1, f1, f2` (f1 = f2 - f1). FDIV is NOT reversed ->
+  `fdiv f1, f2, f1` (f1 = f2 / f1). FNEG -> `fneg f1,f1`.
   FINC/FDEC -> `faddi/fsubi f1, f1, 1.0`.
   F2I -> probe 1b: `fctidz f0, f1; mfvsrd r3, f0` (trunc toward zero).
   I2F/I2F1 -> probe 1b: `mtvsrd f1, r3; fcfid f1, f1`. U2F/U2F1 ->
@@ -328,11 +337,11 @@ matters only for float-typed locals/globals (4-byte lfs/stfs + frsp) and
 
 ## 6. Remaining steps after codegen.e
 
-- langdrv.pl (TODO 5): ppc64le toolchain selection — CC=
-  powerpc64le-linux-gnu-gcc, link flags `-static -no-pie`, run under
-  qemu-ppc64le-static. Both tools confirmed installed.
-- Build stage-0 and smoke-test hello world (TODO 6): compile with the
-  stage-0 compiler, assemble with the cross gcc, run under qemu.
+- langdrv.pl (TODO 5): DONE — ppc64le branch: cross cc
+  powerpc64le-linux-gnu-gcc, `-static` for cross builds (qemu-ppc64le-static
+  has no dynamic loader), `-no-pie` for native.
+- Build stage-0 and smoke-test (TODO 6): DONE — hello world, getchar,
+  negative-number putd, and calc.e all run correctly under qemu-ppc64le-static.
 - transpiler/tests/run_tests.sh (TODO 7): add the ppc64le run-correctness
   section mirroring the riscv/mips sections.
 - transpiler/fixpoint.sh (TODO 8): add the ppc64le self-host target.
@@ -347,3 +356,48 @@ decided above. Step 4 is transcription, not investigation. Do not re-read
 RETARGET.md, RETARGET-PHASE2.md, BOOTSTRAP.md, run_tests.sh, or codegen.he
 beyond the pinned line ranges. Do not re-probe the hand-asm printf issue —
 its root cause is understood and irrelevant to compiler output.
+
+## 8. Frame model and the ELFv2 LR slot (fixes, run-verified)
+
+Two frame-related bugs were found and fixed while smoke-testing calc.e; both
+are pinned here so the fixpoint/CI work does not regress them.
+
+### 8a. STKENTER/STKLEAVE: fp-anchored model (codegen.e, CD_STKENTER/LEAVE)
+
+All five backends share one frame model: the frame pointer is set to the
+entry-sp save area, and the frontend's negative frame offsets (locals, spilled
+args) hang below it; CD_MODSTK then grows sp below the locals. The first ppc64
+STKENTER deviated — it set r31 to the bottom of a pre-combined save+RG_N
+frame, so every local landed below sp and callees clobbered them. The fix
+matches arm64/riscv/mips exactly:
+
+    mflr 0; std 0,16(1); std 31,-8(1)      # LR above entry sp, r31 below
+    stdu 1,-16(1); mr 31,1                 # r31 = entry-sp save area
+    addi 1,1,prom_shift                    # (prom_shift < 0: RG_N save area)
+    std r29+i, prom_shift+i*8(31)          # promoted-reg saves
+
+STKLEAVE restores the promoted regs, then `addi 1,31,16` (sp = entry sp from
+OUR r31 — must happen before r31 is overwritten), then `ld 0,16(1)` / `mtlr 0`
+/ `ld 31,-8(1)` from the entry-r1 slots.
+
+### 8b. The ELFv2 LR slot: 32-byte call dip (langc.e callpad())
+
+ELFv2 saves the callee's LR 16 bytes ABOVE the entry sp — at
+[bl_sp+16, bl_sp+24). Our frame packs locals down to sp, so that slot lands on
+the two locals nearest sp: in calc.e readline, getchar's LR clobbered `over`
+and ferror's clobbered `nul` (read back as garbage — the classic
+non-deterministic corruption). gcc avoids this by carrying a dead gap at the
+bottom of every caller frame (verified in gcc -O0/-O2 output: locals start at
+r31+40, the LR slot falls in the gap).
+
+The fix is `callpad()` in langc.e: every ppc64 call dips sp by 32 bytes before
+the argument pushes, so the callee's LR lands in the dead dip area. 32 is a
+multiple of 16 (sp stays aligned), and the dip + pushes are released by the
+single `Zsp=modstk(savezsp)` after the call, so bookkeeping stays symmetric.
+The other four backends keep the plain 16-alignment pad (callpad returns the
+old formula for them — their prologues save fp/ra below sp, so they have no
+LR-slot problem). All 7 pad sites (direct call, FP-marshal call, method call
+x2, ICALL) go through callpad().
+
+Run-verified: calc.e on ppc64le matches x86_64 output exactly on
+3+4 / 10*5 / 100/3 / 2.5+1.5 / -7+2 / 1+2*3 / (1+2)*3; full suite 920/0.

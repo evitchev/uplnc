@@ -2512,6 +2512,23 @@ func doblock()
   Zsp=modstk(bsp);
   ssymtabcut(&locsymtab,blev);
 }
+/* Stack padding before a call's argument pushes. The usual job is keeping sp
+   16-byte aligned at the call boundary; nslots is the number of stack slots
+   the call will push. PPC64/ELFv2 needs more than alignment: the callee saves
+   its link register 16 bytes ABOVE its entry sp -- at [bl_sp+16, bl_sp+24) --
+   and our frame packs locals down to sp, so that slot would land on the two
+   locals nearest sp (calc.e readline: getchar's LR clobbered `over`, ferror's
+   clobbered `nul`, both read back as garbage). Every ppc64 call therefore
+   dips sp by 32 before the pushes: the callee's LR then lands in the dead dip
+   area, the same dead gap gcc's own ppc64 caller frames carry at the bottom
+   of the frame. 32 is a multiple of 16, so sp stays aligned; the dip and the
+   pushed args are all released by the single Zsp=modstk(savezsp) after the
+   call, so the bookkeeping stays symmetric. */
+func callpad(nslots:int)
+{
+  if(target.arch==ARCH_PPC64)return 32;
+  return (((Zsp-nslots*target.stackslot)%16)+16)%16;
+}
 func modstk(newsp:int)
 {
   var int:k;
@@ -5082,7 +5099,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         /* both guards firing means cnt could exceed atypes[32]; bail before the
            write loop overruns it (error() does not stop execution on its own) */
         if((cint>6)||(cfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
-        pad=(((Zsp-cnt*target.stackslot)%16)+16)%16;
+        pad=callpad(cnt);
         if(pad)Zsp=modstk(Zsp-pad);
         j=cnt-1;rr=r;
         while(rr){k=treetocode(rr->l,&lval2);if(k)rvalue(&lval2);
@@ -5103,8 +5120,8 @@ func ct_FUNC(node:*enode,lval:*elval)
            occupies a 16-byte slot so sp stays aligned -- so the alignment pad
            is always 0 there and the marshal/cleanup byte counts match. */
         nstack=cnt-target.nargreg;if(nstack<0)nstack=0;
-        if(cnt>target.nargreg)pad=(((Zsp-nstack*target.stackslot)%16)+16)%16;
-        else pad=(((Zsp-cnt*target.stackslot)%16)+16)%16;
+        if(cnt>target.nargreg)pad=callpad(nstack);
+        else pad=callpad(cnt);
         if(pad)Zsp=modstk(Zsp-pad);
         /* push each arg; a double is fpush'd as raw bits into its (word or
            16-byte) slot so the integer marshal loads it into the arg register
@@ -5176,7 +5193,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       if(mfp>8)error(">8 floating-point args");
       if((mcint>6)||(mfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
       savezsp2=Zsp;
-      pad2=(((Zsp-cnt2*target.stackslot)%16)+16)%16;
+      pad2=callpad(cnt2);
       if(pad2)Zsp=modstk(Zsp-pad2);
       mj=cnt2-1;rr2=r;
       while(rr2){k=treetocode(rr2->l,&lval2);if(k)rvalue(&lval2);
@@ -5204,8 +5221,8 @@ func ct_FUNC(node:*enode,lval:*elval)
       if(target.arch!=ARCH_I386)
       {
         savezsp2=Zsp;
-        if(cnt2>target.nargreg)pad2=(((Zsp-(cnt2-target.nargreg)*target.stackslot)%16)+16)%16;
-        else pad2=(((Zsp-cnt2*target.stackslot)%16)+16)%16;
+        if(cnt2>target.nargreg)pad2=callpad(cnt2-target.nargreg);
+        else pad2=callpad(cnt2);
         if(pad2)Zsp=modstk(Zsp-pad2);
       }
       while(r)
@@ -5281,7 +5298,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       icnt=0;irr=r;while(irr){icnt++;irr=irr->r;}
       if(icnt>target.nargreg)
       error("this many arguments in an indirect call are not supported yet");
-      ipad=(((Zsp-(icnt+1)*target.stackslot)%16)+16)%16;
+      ipad=callpad(icnt+1);
       if(ipad)Zsp=modstk(Zsp-ipad);
       if(treetocode(l,&lval2))rvalue(&lval2);   /* callee address */
       zpush();

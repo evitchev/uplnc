@@ -36,7 +36,7 @@ with the target's cc, e.g. a platform shim), assembler files, or object files
 (object files are accepted when linking).
 
 Options:
-  -march=ARCH    Target: i386, x86_64, arm64, riscv64, or mips64
+  -march=ARCH    Target: i386, x86_64, arm64, riscv64, mips64, or ppc64le
   -o FILE        Write the output to FILE (default when linking: a.out)
   -S             Compile .e sources to assembly without assembling
   -c             Compile .e/.c/.s inputs to object files without linking
@@ -74,7 +74,7 @@ usage(*STDOUT, 0) if $help;
 fail('-S and -c cannot be used together') if $emit_asm && $compile_only;
 fail('no input files') unless @ARGV;
 
-my %valid_arch = map { $_ => 1 } qw(i386 x86_64 arm64 riscv64 mips64);
+my %valid_arch = map { $_ => 1 } qw(i386 x86_64 arm64 riscv64 mips64 ppc64le);
 fail("unsupported target '$arch'") unless $valid_arch{$arch};
 fail('-o with -S or -c requires exactly one input')
     if defined($output) && ($emit_asm || $compile_only) && @ARGV != 1;
@@ -285,6 +285,12 @@ if ($arch eq 'i386') {
 } elsif ($arch eq 'riscv64') {
     $default_cc = $machine eq 'riscv64' ? 'gcc' : 'riscv64-linux-gnu-gcc';
     @link_flags = $machine eq 'riscv64' ? ('-no-pie') : ('-static');
+} elsif ($arch eq 'ppc64le') {
+    # Cross builds must be static: qemu-ppc64le-static has no ppc64le dynamic
+    # loader (/lib64/ld64.so.2), so a PIE/dynamic binary cannot start. The
+    # emitted TOC prologue is anchor-relaxed by the static link the same way.
+    $default_cc = $machine eq 'ppc64le' ? 'gcc' : 'powerpc64le-linux-gnu-gcc';
+    @link_flags = $machine eq 'ppc64le' ? ('-no-pie') : ('-static');
 } else {
     $default_cc = $machine eq 'mips64' ? 'gcc' : 'mips64-linux-gnuabi64-gcc';
     @assemble_flags = ('-mno-abicalls', '-fno-pic', '-G', '0');

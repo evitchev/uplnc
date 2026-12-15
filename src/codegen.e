@@ -2417,13 +2417,418 @@ func cd_write_mips(*scode:this)
   else
   {fprintf(stderr,"%d ",this->code);error("unknown opcode (mips)");}
 }
-/* ppc64le emitter. STUB: the dispatch branch and register model landed first;
-   the full opcode lowering (cd_write_ppc64) is the next step. Until then any
-   attempt to emit ppc64 code stops here with a clear error rather than failing
-   to link. Mirrors the shape of the sibling writers so the real body drops in. */
+/* ===================== PPC64LE (POWER, 64-bit, little-endian) backend ======
+   ELFv2. r3 = accumulator (RG_A), r4 = 2nd operand (RG_D); r11/r12 = scratch
+   (the helpers hardcode them, clear of every IR-destination register); r31 =
+   frame pointer, r1 = stack (16-byte aligned at every call boundary), r2 = TOC,
+   r0 = LR save / literal zero. Integer args r3..r10, FP args travel as raw bits
+   in those same integer registers (the variadic convention -- what printf
+   reads -- exactly like riscv/mips), return r3 (int) / f1 (double). FP ops use
+   f1 = accumulator (also the ELFv2 double return register), f2 = 2nd operand,
+   f0/f3 = conversion scratch. Every function opens with gcc's TOC pair anchored
+   at a self-emitted .LCF<n> label so libc calls work in a static non-PIC
+   executable (the linker relaxes the pair to an absolute lis/addi of .TOC.).
+   Integer/pointer + full double FP; conversions and compares use VSX/isel
+   (POWER7+). Operand order matches the sibling RISC backends: for a binary op
+   the LEFT operand is r2nd (RG_D) and the RIGHT is the accumulator (RG_A), the
+   result lands in the accumulator (see the x86cmp/armcmpset comments). */
+var ppc64_tocid:int;   /* unique .LCF<n> TOC-anchor label, one per function */
+func ppc64arg(i:int)   /* ELFv2 integer argument registers r3..r10 */
+{
+  if(i==0)return "3";
+  else if(i==1)return "4";
+  else if(i==2)return "5";
+  else if(i==3)return "6";
+  else if(i==4)return "7";
+  else if(i==5)return "8";
+  else if(i==6)return "9";
+  else if(i==7)return "10";
+  error("ppc64: more than 8 register arguments not supported");
+  return "3";
+}
+func loadimm_ppc64(reg:*char,val:int)
+{
+  /* Load a 32-bit-representable immediate, sign-extended to 64 bits. li covers
+     the 16-bit signed range; larger values go through lis+oris+ori. As in
+     loadimm_arm64 we deliberately rely on every literal fitting 32 bits (the
+     bootstrap stage-0 uses 32-bit int), so no >>32 chunk is emitted. */
+  if((val>=(0-32768))&&(val<32768))
+  {ot("li ");outstr(reg);outstr(", ");outdec(val);nl();return ;}
+  ot("lis ");outstr(reg);outstr(", ");outdec((val>>16)&65535);nl();
+  ot("oris ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");
+  outdec((val>>16)&65535);nl();
+  ot("ori ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");
+  outdec(val&65535);nl();
+}
+func addimm_ppc64(dst:*char,src:*char,val:int)
+{
+  /* dst = src + val (val may be negative); addi has a 16-bit signed immediate,
+     scratch r12 for bigger (distinct from the r11 address scratch). */
+  if((val>=(0-32768))&&(val<32768))
+  {ot("addi ");outstr(dst);outstr(", ");outstr(src);outstr(", ");outdec(val);nl();}
+  else
+  {
+    loadimm_ppc64("12",val);
+    ot("add ");outstr(dst);outstr(", ");outstr(src);outstr(", 12");nl();
+  }
+}
+func gaddr_ppc64(reg:*char,name:*char,off:int)
+{
+  /* reg = &name[+off]: the 6-instruction absolute-address sequence for a static
+     non-PIC executable (addis with an r0 base acts as li for @highest). */
+  ot("addis ");outstr(reg);outstr(", 0, ");outname(name);outstr("@highest");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@higher");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@h");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@l");nl();
+  if(off)addimm_ppc64(reg,reg,off);
+}
+func gaddr_lab_ppc64(reg:*char,idx:int)
+{
+  /* reg = &.LF<idx>: the float-literal pool label (dumpfloats emits
+     `.LF<i>: .double` in .rodata). Static non-PIC absolute-address sequence;
+     `la` is not accepted by this gas. The @highest/@higher/@h/@l modifiers
+     resolve against a local .LF label (run-verified under qemu). */
+  ot("addis ");outstr(reg);outstr(", 0, .LF");outdec(idx);outstr("@highest");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@higher");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@h");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@l");nl();
+}
+func gaddr_lit_ppc64(reg:*char,off:int)
+{
+  /* reg = &.L<stlab>[+off]: the string-literal pool base (dumplits emits it at
+     printlab(stlab)). Static non-PIC absolute-address sequence; the
+     @highest/@higher/@h/@l modifiers resolve against the local .L label the
+     same way they do for the .LF float-pool labels. */
+  ot("addis ");outstr(reg);outstr(", 0, ");printlab(stlab);outstr("@highest");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@higher");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@h");nl();
+  ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
+  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@l");nl();
+  if(off)addimm_ppc64(reg,reg,off);
+}
+func framemem_ppc64(op:*char,reg:*char,off:int)
+{
+  /* op reg, off(r31); compute the address in r11 when off exceeds 16 bits */
+  if((off>=(0-32768))&&(off<32768))
+  {ot(op);outstr(" ");outstr(reg);outstr(", ");outdec(off);outstr("(31)");nl();}
+  else
+  {addimm_ppc64("11","31",off);ot(op);outstr(" ");outstr(reg);outstr(", 0(11)");nl();}
+}
+func ptrmem_ppc64(op:*char,reg:*char,base:*char,off:int)
+{
+  /* op reg, off(base); fold a large off into the base via r11 */
+  if((off>=(0-32768))&&(off<32768))
+  {ot(op);outstr(" ");outstr(reg);outstr(", ");outdec(off);outstr("(");outstr(base);outstr(")");nl();}
+  else
+  {addimm_ppc64("11",base,off);ot(op);outstr(" ");outstr(reg);outstr(", 0(11)");nl();}
+}
+/* Integer compare -> 0/1 in the accumulator. UPLNC puts the LEFT operand in
+   r2nd (RG_D/r4) and the RIGHT in the accumulator (r3), so we compare r2nd
+   against r3. Positive conditions (lt/gt/eq) load r11=0,r12=1 and isel picks
+   r12 when true; negated forms (le/ge/ne) load r11=1 and isel picks r0 (=0)
+   when true, leaving r11 (=1) otherwise. BO: lt=0, gt=1, eq=2 (cr0). Unsigned
+   uses cmpld; eq is sign-agnostic so cmpd suffices. Verified under qemu. */
+func ppc64cmpset(this:*scode,bo:int,negp:int,unsp:int)
+{
+  ot("li 11,");outdec(negp?1:0);nl();
+  if(!negp){ot("li 12,1");nl();}
+  ot(unsp?"cmpld 0, ":"cmpd 0, ");outstr(r2nd(this));outstr(", 3");nl();
+  ot("isel 3, ");outstr(negp?"0":"12");outstr(", 11, ");outdec(bo);nl();
+}
+func xmulreg_ppc64(k:int,s:*char)
+{
+  var int:l;
+  if(k==1)return ;
+  if(k==0){ot("li ");outstr(s);outstr(", 0");nl();return ;}
+  l=1;
+  while(l<31)if(k==(1<<l))
+  {ot("sldi ");outstr(s);outstr(", ");outstr(s);outstr(", ");outdec(l);nl();return ;}
+  else l++;
+  loadimm_ppc64("12",k);
+  ot("mulld ");outstr(s);outstr(", ");outstr(s);outstr(", 12");nl();
+}
+func xdivconst_ppc64(k:int)
+{
+  var int:l;
+  if(k==1)return ;
+  if(!k){error("division by zero");return ;}
+  l=1;
+  while(l<31)if(k==(1<<l))
+  {ot("srad 3, 3, ");outdec(l);nl();return ;}
+  else l++;
+  loadimm_ppc64("12",k);
+  ol("divd 3, 3, 12");   /* quotient straight to RT=r3 */
+}
 func cd_write_ppc64(*scode:this)
 {
-  error("ppc64: backend not implemented yet (emitter is the next step)");
+  if(this->code==CD_ZCALL)
+  {
+    /* ELFv2 global entry: the callee sets up its own TOC, so a plain `bl` is
+       enough. N64/riscv sign-extend a 32-bit int return per their psABI, but
+       ELFv2 does not -- a getchar/fgetc returning int leaves the upper half of
+       r3 undefined, so sign-extend w3 like the x86_64 cltq. */
+    ot("bl ");outname(this->str);nl();
+    if(this->str)
+    if(strid(this->str,"getchar")||strid(this->str,"getc")||strid(this->str,"fgetc"))
+    ol("extsw 3, 3");
+  }
+  else if(this->code==CD_ICALL)
+  {
+    /* the callee address was pushed below the args; r11 is scratch, not an arg
+       register, and untouched by CD_MARSHAL. */
+    ot("ld 11, ");outdec(this->arg);outstr("(1)");nl();
+    ol("mtctr 11");
+    ol("bctr");
+  }
+  else if(this->code==CD_SPILLARGS)
+  {
+    /* callee prologue: spill the incoming arg registers to their param slots
+       (prom_shift-8, prom_shift-16, ...), so params resolve as ordinary slots.
+       FP args already travel as raw bits in these integer registers. */
+    var int:i;
+    for(i=0;i<this->arg;i++)
+    framemem_ppc64("std",ppc64arg(i),prom_shift-(i+1)*target.wordsize);
+  }
+  else if(this->code==CD_MARSHAL)
+  {
+    /* caller: load the pushed args (16-byte slots) into r3..r10 */
+    var int:i;
+    for(i=0;i<this->arg;i++)
+    ptrmem_ppc64("ld",ppc64arg(i),"1",i*target.stackslot);
+  }
+  else if(this->code==CD_LAB)
+  {printlab(this->arg);col();nl();}
+  else if(this->code==CD_JUMP)
+  {ot("b ");printlab(this->arg);nl();}
+  else if(this->code==CD_TESTJUMP)
+  {ol("cmpdi 3, 0");ot("beq ");printlab(this->arg);nl();}
+  else if(this->code==CD_TESTNEJUMP)
+  {ol("cmpdi 3, 0");ot("bne ");printlab(this->arg);nl();}
+  else if(this->code==CD_NEG)ol("neg 3, 3");
+  else if(this->code==CD_LNOT)   /* (r3 == 0) ? 1 : 0 -- cntlzd+srdi idiom */
+  {ol("cntlzd 11, 3");ol("srdi 3, 11, 6");}
+  else if(this->code==CD_BYTECONV)
+  {
+    /* sign: extsb; zero: clrldi keeps only the low byte (sldi/srad cannot take
+       a 56 shift -- their immediate field is 0-31). Run-verified under qemu. */
+    if(this->arg)ol("extsb 3, 3");
+    else ol("clrldi 3, 3, 56");
+  }
+  else if(this->code==CD_BNOT)ol("not 3, 3");
+  else if(this->code==CD_EQ)ppc64cmpset(this,2,0,0);
+  else if(this->code==CD_NEQ)ppc64cmpset(this,2,1,0);
+  else if(this->code==CD_ZGE)ppc64cmpset(this,0,1,0);
+  else if(this->code==CD_UGE)ppc64cmpset(this,0,1,1);
+  else if(this->code==CD_ZLE)ppc64cmpset(this,1,1,0);
+  else if(this->code==CD_ULE)ppc64cmpset(this,1,1,1);
+  else if(this->code==CD_ZLT)ppc64cmpset(this,0,0,0);
+  else if(this->code==CD_ULT)ppc64cmpset(this,0,0,1);
+  else if(this->code==CD_ZGT)ppc64cmpset(this,1,0,0);
+  else if(this->code==CD_UGT)ppc64cmpset(this,1,0,1);
+  else if(this->code==CD_BOR2REGS)op3("or ","3","3",r2nd(this));
+  else if(this->code==CD_BXOR2REGS)op3("xor ","3","3",r2nd(this));
+  else if(this->code==CD_BAND2REGS)op3("and ","3","3",r2nd(this));
+  else if(this->code==CD_ADD2REGS)op3("add ","3","3",r2nd(this));
+  else if(this->code==CD_SUB2REGS)op3("subf ","3","3",r2nd(this));   /* left-right: subf rA,rS,rB = rB - rS, so r3 = r4 - r3 */
+  else if(this->code==CD_MUL2REGS)op3("mulld ","3","3",r2nd(this));
+  else if(this->code==CD_DIV2REGS)op3("divd ","3",r2nd(this),"3");   /* left/right: r3 = r4 / r3 */
+  else if(this->code==CD_MOD2REGS)                                    /* left%right */
+  {op3("divd ","11",r2nd(this),"3");op3("mulld ","11","11","3");op3("subf ","3","11",r2nd(this));}
+  else if(this->code==CD_UDIV2REGS)op3("divdu ","3",r2nd(this),"3"); /* unsigned left/right */
+  else if(this->code==CD_UMOD2REGS)                                   /* unsigned left%right */
+  {op3("divdu ","11",r2nd(this),"3");op3("mulld ","11","11","3");op3("subf ","3","11",r2nd(this));}
+  else if(this->code==CD_STKENTER)
+  {
+    var int:i;var int:frame;
+    /* gcc's TOC pair FIRST, anchored at a self-emitted .LCF<n> at function
+       offset 0 -- the linker relaxes it to an absolute .TOC. load, so r2 is
+       correct regardless of the runtime r12 and libc calls work. */
+    ppc64_tocid=ppc64_tocid+1;
+    ot(".LCF");outdec(ppc64_tocid);col();nl();
+    ot("addis 2, 12, .TOC.-.LCF");outdec(ppc64_tocid);outstr("@ha");nl();
+    ot("addi 2, 2, .TOC.-.LCF");outdec(ppc64_tocid);outstr("@l");nl();
+    ol("mflr 0");
+    ol("std 0, 16(1)");
+    cfi1("def_cfa_offset",24);
+    ol("std 31, -8(1)");
+    cfi2("offset",31,-8);
+    /* fp-anchored model, the same one %rbp/x29/s0/$fp use on the other four
+       targets: r31 becomes the entry-sp save area (stdu 16 for the r31 save;
+       the LR lives in the 16(r1) slot above the entry sp, the ELFv2 standard
+       slot), the promoted registers go in [r31+prom_shift, r31), and the
+       frontend's negative frame offsets -- which the promotion pass shifted
+       by prom_shift -- are then relative to r31. CD_MODSTK grows sp below
+       them for the locals. The old code set r31 to the bottom of a combined
+       save+RG_N frame instead, so every local landed below sp and callees
+       clobbered them (calc.e readline: nul/over read back as garbage). */
+    ol("stdu 1, -16(1)");
+    cfi1("def_cfa_offset",24);
+    ol("mr 31, 1");
+    cfi1("def_cfa_register",31);
+    if(prom_shift)addimm_ppc64("1","1",prom_shift);
+    for(i=0;i<prom_nreg;i++)
+    {
+      framemem_ppc64("std",regnames[RG_N0+i],prom_shift+i*target.wordsize);
+      cfi2("offset",dwfnsave(i),prom_shift+i*target.wordsize-24);
+    }
+  }
+  else if(this->code==CD_STKLEAVE)
+  {
+    var int:i;
+    cfi("remember_state");
+    for(i=0;i<prom_nreg;i++)
+    framemem_ppc64("ld",regnames[RG_N0+i],prom_shift+i*target.wordsize);
+    /* Restore order: promoted regs from the save area (r31-relative), then
+       sp = r31 + 16 -- the entry sp, which drops every CD_MODSTK growth --
+       and only then LR and r31 from the entry-r1 slots: the r31 save lives
+       at -8 of OLD r1 and the LR at 16 of OLD r1, both addressed through
+       the entry-sp r1. (sp must be rebuilt from OUR r31 before that r31 is
+       overwritten with the caller's.) */
+    cfi1("def_cfa_offset",24);
+    ol("addi 1, 31, 16");
+    ol("ld 0, 16(1)");
+    ol("mtlr 0");
+    ol("ld 31, -8(1)");
+    cfi2("def_cfa",1,16);
+    cfi1("restore",0);
+    cfi1("restore",31);
+  }
+  else if(this->code==CD_INCREG)
+  {if(this->arg>0)addimm_ppc64("3","3",this->arg);}
+  else if(this->code==CD_DECREG)
+  {if(this->arg>0)addimm_ppc64("3","3",0-this->arg);}
+  else if(this->code==CD_MODSTK)
+  {
+    var int:a;
+    a=this->arg;if(a<0)a=0-a;
+    a=(a+target.stackslot-1)/target.stackslot*target.stackslot;   /* keep sp aligned */
+    if(this->arg>0)addimm_ppc64("1","1",a);
+    else if(this->arg<0)addimm_ppc64("1","1",0-a);
+  }
+  else if(this->code==CD_SHL)op3("sld ","3",r2nd(this),"3");
+  else if(this->code==CD_ASR)op3("srad ","3",r2nd(this),"3");
+  else if(this->code==CD_SHR)op3("srd ","3",r2nd(this),"3");
+  else if(this->code==CD_MULREG)xmulreg_ppc64(this->arg,regnames[this->reg]);
+  else if(this->code==CD_DIVCONST)xdivconst_ppc64(this->arg);
+  else if(this->code==CD_PUSH){ol("stdu 1, -16(1)");ol("std 3, 0(1)");}
+  else if(this->code==CD_POP){ol("ld 4, 0(1)");ol("addi 1, 1, 16");}
+  else if(this->code==CD_MOVAD)ol("mr 4, 3");
+  else if(this->code==CD_MOVR)   /* dst, src */
+  movins("mr ",regnames[this->reg],regnames[this->arg]);
+  else if(this->code==CD_RET){ol("blr");cfi("restore_state");}
+  else if(this->code==CD_LDLIT)   /* address of the string-literal pool + offset */
+  {gaddr_lit_ppc64(regnames[this->reg],this->arg);}
+  else if(this->code==CD_LDN)
+  {if(this->arg==0){ol("li 3, 0");if(regnames[this->reg]!="3")movins("mr ",regnames[this->reg],"3");}
+    else loadimm_ppc64(regnames[this->reg],this->arg);}
+  else if(this->code==CD_LDNW)   /* wide literal: the assembler builds the value */
+  {ot("li ");outstr(regnames[this->reg]);outstr(", ");outstr(this->str);nl();}
+  else if(this->code==CD_LDA)gaddr_ppc64(regnames[this->reg],this->str,this->arg);
+  else if(this->code==CD_LEA)addimm_ppc64(regnames[this->reg],"31",this->arg);
+  else if(this->code==CD_STOW)
+  {gaddr_ppc64("11",this->str,this->arg);ol("std 3, 0(11)");}
+  else if(this->code==CD_STOB)
+  {gaddr_ppc64("11",this->str,this->arg);ol("stb 3, 0(11)");}
+  else if(this->code==CD_STOW2)ptrmem_ppc64("std","3","4",this->arg);
+  else if(this->code==CD_STOB2)ptrmem_ppc64("stb","3","4",this->arg);
+  else if(this->code==CD_STLW)framemem_ppc64("std","3",this->arg);
+  else if(this->code==CD_STLB)framemem_ppc64("stb","3",this->arg);
+  else if(this->code==CD_LBRB)   /* sign-extended byte load: lbz + extsb (no `lb` on ppc64) */
+  {ptrmem_ppc64("lbz","3","3",this->arg);ol("extsb 3, 3");}
+  else if(this->code==CD_LBRW)ptrmem_ppc64("ld","3","3",this->arg);
+  else if(this->code==CD_LBRA)addimm_ppc64("3","3",this->arg);
+  else if(this->code==CD_LDW)
+  {gaddr_ppc64("11",this->str,this->arg);ot("ld ");outstr(regnames[this->reg]);outstr(", 0(11)");nl();}
+  else if(this->code==CD_LDB)   /* signed global byte: lbz + extsb */
+  {gaddr_ppc64("11",this->str,this->arg);
+    ot("lbz ");outstr(regnames[this->reg]);outstr(", 0(11)");nl();
+    ot("extsb ");outstr(regnames[this->reg]);outstr(", ");outstr(regnames[this->reg]);nl();}
+  else if(this->code==CD_LDLW)framemem_ppc64("ld",regnames[this->reg],this->arg);
+  else if(this->code==CD_LDLB)   /* signed local byte: lbz + extsb (cf. ldrsb/lb) */
+  {framemem_ppc64("lbz",regnames[this->reg],this->arg);
+    movins("extsb ",regnames[this->reg],regnames[this->reg]);}
+  else if(this->code==CD_LDBU)   /* unsigned char: zero-extend (lbz) */
+  {gaddr_ppc64("11",this->str,this->arg);ot("lbz ");outstr(regnames[this->reg]);outstr(", 0(11)");nl();}
+  else if(this->code==CD_LDLBU)framemem_ppc64("lbz",regnames[this->reg],this->arg);
+  else if(this->code==CD_LBRBU)ptrmem_ppc64("lbz","3","3",this->arg);
+  /* ---- PPC64LE floating point (ELFv2): f1 = accumulator (also the double
+     return register, so `return d` needs no move), f2 = 2nd operand, f0/f3 =
+     conversion scratch. FP args are raw bits in the integer registers (the
+     variadic convention), so they reuse the integer marshaling above. ---- */
+  else if(this->code==CD_FLDLIT)
+  {gaddr_lab_ppc64("11",this->arg);ol("lfd 1, 0(11)");}
+  else if(this->code==CD_F2I){ol("fctidz 0, 1");ol("mfvsrd 3, 0");}   /* double->long, trunc */
+  else if(this->code==CD_FLDLOC)framemem_ppc64("lfd","1",this->arg);
+  else if(this->code==CD_FLDGLB)
+  {gaddr_ppc64("11",this->str,this->arg);ol("lfd 1, 0(11)");}
+  else if(this->code==CD_FSTLOC)framemem_ppc64("stfd","1",this->arg);
+  else if(this->code==CD_FSTGLB)
+  {gaddr_ppc64("11",this->str,this->arg);ol("stfd 1, 0(11)");}
+  else if(this->code==CD_FPUSH){ol("stdu 1, -16(1)");ol("stfd 1, 0(1)");}
+  else if(this->code==CD_FPOP){ol("lfd 2, 0(1)");ol("addi 1, 1, 16");}
+  else if(this->code==CD_FADD)ol("fadd 1, 2, 1");
+  else if(this->code==CD_FSUB)ol("fsub 1, 2, 1");   /* left-right: fsub fA,fS,fB = fS - fB, so f1 = f2 - f1 */
+  else if(this->code==CD_FMUL)ol("fmul 1, 2, 1");
+  else if(this->code==CD_FDIV)ol("fdiv 1, 2, 1");   /* left/right: f1 = f2 / f1 */
+  else if(this->code==CD_I2F){ol("mtvsrd 1, 3");ol("fcfid 1, 1");}   /* promote right (signed) */
+  else if(this->code==CD_I2F1){ol("mtvsrd 2, 4");ol("fcfid 2, 2");}  /* promote left (signed) */
+  else if(this->code==CD_U2F){ol("mtvsrd 1, 3");ol("fcfidu 1, 1");}  /* unsigned: hardware convert */
+  else if(this->code==CD_U2F1){ol("mtvsrd 2, 4");ol("fcfidu 2, 2");}
+  else if(this->code==CD_FCMP)
+  {
+    /* fcmpu 0, f2, f1 compares left(f2) vs right(f1); mfcr 128 pulls cr0's bits
+       down, rlwinm picks the field bit. fne = eq-shape inverted; fle/fge pre-or
+       the neighbouring bit in with cror. Result 0/1 in the int accumulator r3. */
+    ol("fcmpu 0, 2, 1");
+    if(this->arg==FCMP_LE)ol("cror 2, 0, 2");
+    else if(this->arg==FCMP_GE)ol("cror 2, 1, 2");
+    if(this->arg==FCMP_NE){ol("mfcr 11, 128");ol("rlwinm 11, 11, 3, 1");ol("xori 3, 11, 1");}
+    else
+    {
+      var int:bit;
+      if(this->arg==FCMP_LT)bit=1;
+      else if(this->arg==FCMP_GT)bit=2;
+      else bit=3;   /* EQ, LE, GE all read the EQ bit after the cror */
+      ol("mfcr 11, 128");
+      ot("rlwinm 3, 11, ");outdec(bit);outstr(", 1");nl();
+    }
+  }
+  else if(this->code==CD_FBOOL)   /* (f1 != 0.0) */
+  {ol("fcmpu 0, 1, 1");ol("mfcr 11, 128");ol("rlwinm 11, 11, 2, 1");ol("xori 3, 11, 1");}
+  else if(this->code==CD_FNEG)ol("fneg 1, 1");
+  else if(this->code==CD_FINC){ol("fmr 3, 1");ol("li 2, 1");ol("mtvsrd 2, 2");ol("fcfid 2, 2");ol("fadd 1, 3, 2");}
+  else if(this->code==CD_FDEC){ol("fmr 3, 1");ol("li 2, 1");ol("mtvsrd 2, 2");ol("fcfid 2, 2");ol("fsub 1, 3, 2");}
+  else if(this->code==CD_FLDLOCS)            /* 4-byte float: lfs widens single->double in place */
+  {framemem_ppc64("lfs","1",this->arg);}
+  else if(this->code==CD_FLDGLBS)
+  {gaddr_ppc64("11",this->str,this->arg);ol("lfs 1, 0(11)");}
+  else if(this->code==CD_FSTLOCS)            /* narrow the double into a float slot */
+  {ol("frsp 3, 1");framemem_ppc64("stfs","3",this->arg);}
+  else if(this->code==CD_FSTGLBS)
+  {ol("frsp 3, 1");gaddr_ppc64("11",this->str,this->arg);ol("stfs 3, 0(11)");}
+  else if(this->code==CD_FLBR)ptrmem_ppc64("lfd","1","3",this->arg);
+  else if(this->code==CD_FLBRS)
+  {ptrmem_ppc64("lfs","1","3",this->arg);}
+  else if(this->code==CD_FSTBR2)ptrmem_ppc64("stfd","1","4",this->arg);
+  else if(this->code==CD_FSTBR2S)
+  {ol("frsp 3, 1");ptrmem_ppc64("stfs","3","4",this->arg);}
+  else if(this->code==CD_MARGINT)
+  ptrmem_ppc64("ld",ppc64arg(this->reg),"1",this->arg);
+  else if(this->code==CD_MARGFP)   /* FP args are raw bits in integer regs */
+  ptrmem_ppc64("ld",ppc64arg(this->reg),"1",this->arg);
+  else if(this->code==CD_SARGINT)
+  framemem_ppc64("std",ppc64arg(this->reg),this->arg);
+  else if(this->code==CD_SARGFP)
+  framemem_ppc64("std",ppc64arg(this->reg),this->arg);
+  else if(this->code==CD_IGNORE)
+  ;
+  else
+  {fprintf(stderr,"%d ",this->code);error("unknown opcode (ppc64)");}
 }
 func cd_write_i386(*scode:this)
 {
