@@ -74,6 +74,7 @@ case "$(uname -m)" in
     aarch64) DRVARCH=arm64 ;;
     riscv64) DRVARCH=riscv64 ;;
     mips64)  DRVARCH=mips64 ;;
+    ppc64le) DRVARCH=ppc64le ;;
     *)       DRVARCH=x86_64 ;;
 esac
 # Build for the HOST's own target. Every test that LINKS or RUNS a binary must
@@ -430,7 +431,7 @@ var [1]*int:wpa = {4294967296};
 func main(){return 0;}
 WIDEPTR
     wide_ptr_ok=1
-    for arch in x86_64 arm64 riscv64 mips64; do
+    for arch in x86_64 arm64 riscv64 mips64 ppc64le; do
         if ! "$LPP" "$TMPD/uplnc_wide_ptr_init.e" 2>/dev/null \
                 | "$LANGC" "-march=$arch" > "$TMPD/uplnc_wide_ptr_$arch.s" 2>/dev/null \
                 || ! grep -A1 '^wp:' "$TMPD/uplnc_wide_ptr_$arch.s" | grep -q '\.quad 4294967296' \
@@ -1408,6 +1409,76 @@ else
         bad "mips64 calc build"
     fi
     gatebenches mips64
+fi
+
+echo "[10b] ppc64le backend: programs compile (-march=ppc64le), assemble + run"
+# PPC64LE (ELFv2). Cross-toolchain + qemu-user binfmt on x86, or native gcc on
+# ppc64le. Integer + floating point both run; the skip branch is a safety net
+# for any feature that errors cleanly.
+PPC=""
+# Cross builds must be static: qemu-ppc64le-static has no ppc64le dynamic
+# loader to interpret the PT_INTERP of a dynamically linked binary.
+if command -v powerpc64le-linux-gnu-gcc >/dev/null; then PPC="powerpc64le-linux-gnu-gcc -static"
+elif [ "$(uname -m)" = "ppc64le" ]; then PPC="gcc -no-pie"; fi
+# QEMU_PPC64=/path/to/qemu-ppc64le-static runs the test binaries through that
+# emulator instead of binfmt. Empty -> binfmt.
+PPCRUN="${QEMU_PPC64:-}"
+if [ ! -x "$LANGC" ]; then
+    bad "langc not built"
+elif [ -z "$PPC" ]; then
+    echo "  skip - no ppc64le toolchain (need gcc-powerpc64le-linux-gnu + qemu-user-static)"
+else
+    while read -r name want; do
+        [ -z "$name" ] && continue
+        asm="$TMPD/uplnc_ppc64_$name.s"; bin="$TMPD/uplnc_ppc64_$name"
+        "$TDIR/build/lpp1" "tests/progs/$name.e" 2>/dev/null \
+            | "$TDIR/build/langc" -march=ppc64le > "$asm" 2>/dev/null
+        if grep -q 'not supported on ppc64' "$asm"; then
+            echo "  skip - ppc64le $name.e (feature not implemented on ppc64le yet)"
+        elif grep -qE '[1-9][0-9]* error' "$asm"; then
+            bad "ppc64le $name.e (compile)"
+        elif ! $PPC "$asm" -o "$bin" 2>/dev/null; then
+            bad "ppc64le $name.e (assemble/link)"
+        else
+            $PPCRUN "$bin"; got=$?
+            [ "$got" = "$want" ] && ok "ppc64le $name.e -> exit $got" \
+                                 || bad "ppc64le $name.e (got $got, want $want)"
+        fi
+    done < tests/progs/expected.txt
+    drvbin="$TMPD/uplnc_ppc64_driver"
+    if perl "$DRIVER" -march=ppc64le -o "$drvbin" tests/progs/ret_const.e \
+            2>"$TMPD/uplnc_ppc64_driver.err"; then
+        $PPCRUN "$drvbin"; got=$?
+        [ "$got" = 42 ] && ok "driver selects the ppc64le toolchain and flags" \
+                            || bad "ppc64le driver binary exits $got, want 42"
+    else
+        bad "driver selects the ppc64le toolchain and flags"
+    fi
+    grepbin="$TMPD/uplnc_ppc64_grep"
+    if buildgrep ppc64le "$grepbin" 2>"$TMPD/uplnc_ppc64_grep.err"; then
+        got=$(printf 'abz\nno\naxyz\n' | $PPCRUN "$grepbin" '^a.*z$')
+        want=$(printf 'abz\naxyz\n')
+        [ "$got" = "$want" ] && ok "ppc64le multi-file grep matcher" \
+                                 || bad "ppc64le multi-file grep matcher"
+    else
+        bad "ppc64le multi-file grep build"
+    fi
+    sortbin="$TMPD/uplnc_ppc64_sort"
+    if buildsort ppc64le "$sortbin" 2>"$TMPD/uplnc_ppc64_sort.err"; then
+        got=$(printf 'pear\napple\nBanana\nbanana\napple\n' | $PPCRUN "$sortbin" -f)
+        want=$(printf 'apple\napple\nBanana\nbanana\npear\n')
+        [ "$got" = "$want" ] && ok "ppc64le multi-unit stable sort" \
+                                 || bad "ppc64le multi-unit stable sort"
+    else
+        bad "ppc64le multi-unit sort build"
+    fi
+    calcbin="$TMPD/uplnc_ppc64_calc"
+    if buildcalc ppc64le "$calcbin" 2>"$TMPD/uplnc_ppc64_calc.err"; then
+        checkcalc ppc64le "$calcbin" "$PPCRUN"
+    else
+        bad "ppc64le calc build"
+    fi
+    gatebenches ppc64le
 fi
 
 echo "[11] example utilities: examples/*.e build and run (M7 'proof it's real')"
@@ -2489,6 +2560,7 @@ case "$(uname -m)" in
     aarch64) TUIHOST=arm64;;
     riscv64) TUIHOST=riscv64;;
     mips64) TUIHOST=mips64;;
+    ppc64le) TUIHOST=ppc64le;;
     *) TUIHOST="";;
 esac
 if [ -z "$TUIHOST" ]; then
@@ -2511,7 +2583,8 @@ if [ "$TUIHOST" = x86_64 ]; then
 fi
 for xspec in "arm64:aarch64-linux-gnu-gcc:qemu-aarch64-static" \
              "riscv64:riscv64-linux-gnu-gcc:qemu-riscv64-static" \
-             "mips64:mips64-linux-gnuabi64-gcc:${QEMU_MIPS:-qemu-mips64-static}"; do
+             "mips64:mips64-linux-gnuabi64-gcc:${QEMU_MIPS:-qemu-mips64-static}" \
+             "ppc64le:powerpc64le-linux-gnu-gcc:${QEMU_PPC64:-qemu-ppc64le-static}"; do
     xarch=${xspec%%:*}; rest=${xspec#*:}
     xcc=${rest%%:*}; xrun=${rest#*:}
     [ "$xarch" = "$TUIHOST" ] && continue   # already covered natively above
@@ -2665,7 +2738,8 @@ else
 fi
 for xspec in "arm64:aarch64-linux-gnu-gcc:qemu-aarch64-static" \
              "riscv64:riscv64-linux-gnu-gcc:qemu-riscv64-static" \
-             "mips64:mips64-linux-gnuabi64-gcc:${QEMU_MIPS:-qemu-mips64-static}"; do
+             "mips64:mips64-linux-gnuabi64-gcc:${QEMU_MIPS:-qemu-mips64-static}" \
+             "ppc64le:powerpc64le-linux-gnu-gcc:${QEMU_PPC64:-qemu-ppc64le-static}"; do
     xarch=${xspec%%:*}; rest=${xspec#*:}
     xcc=${rest%%:*}; xrun=${rest#*:}
     [ "$xarch" = "$TUIHOST" ] && continue

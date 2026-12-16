@@ -6,9 +6,11 @@ regnames + dwpromreg + langc.e register fix, see section 3 REVISED); steps
 4–6 DONE (full cd_write_ppc64 emitter, langdrv.pl toolchain branch, hello
 world + getchar + negative-number smoke tests pass under qemu-ppc64le-static;
 calc.e runs correctly after the frame-model fixes in section 8). The
-expected.txt suite passes 117/117 under qemu-ppc64le-static after the two
-fixes in section 9 (wide-literal pool load, bctrl for ICALL). Steps 7–10
-pending (run_tests section, fixpoint target, full suite, CI).
+expected.txt suite passes 117/117 under qemu-ppc64le-static; sections 9–10
+pin the fixes that got it there (wide-literal pool load, bctrl for ICALL, the
+CD_CALLPAD opcode, ori for @l, FBOOL zero-compare, srdi for DIVCONST). Step 7
+is DONE (run_tests.sh section [10b] + bench.sh ppc64le target); steps 8–10
+pending (fixpoint target, full suite, CI).
 This document is the single source of truth for the ppc64le backend work. Every
 anchor point below is pinned by file and line number so the next session can
 write code without re-reading the tree.
@@ -256,7 +258,8 @@ Opcode lowering plan for `cd_write_ppc64()` (all CD_* from codegen.he):
 - CD_RET: `blr` + cfi restore_state. CD_MOVAD: `mr r4, r3`. CD_MOVR:
   `mr dst, src`. CD_IGNORE: nothing. CD_INCREG/CD_DECREG: `addi`.
 - CD_MULREG: k==0 -> `li r3,0`; power of 2 -> `sldi`; else `li r11,k`+`mulld`.
-- CD_DIVCONST: power of 2 -> `srad`; else `li r11,k` + `divd r3,r3,r11`
+- CD_DIVCONST: power of 2 -> `srdi` (NOT `srad` — gas reads the register
+  form; see 10d); else `li r11,k` + `divd r3,r3,r11`
   (quotient goes straight to RT=r3; no move needed — REVISED session 12).
 - FP ops: FP operand order is left=f2, right=f1, result f1 (matches the FP
   compare convention and MIPS). FADD/FMUL are commutative -> `fadd/fmul f1,
@@ -345,10 +348,14 @@ matters only for float-typed locals/globals (4-byte lfs/stfs + frsp) and
   has no dynamic loader), `-no-pie` for native.
 - Build stage-0 and smoke-test (TODO 6): DONE — hello world, getchar,
   negative-number putd, and calc.e all run correctly under qemu-ppc64le-static.
-- transpiler/tests/run_tests.sh (TODO 7): add the ppc64le run-correctness
-  section mirroring the riscv/mips sections. The manual equivalent already
-  passes: expected.txt 117/117, driver exit codes, grep/sort/calc examples
-  all match x86_64 under qemu-ppc64le-static.
+- transpiler/tests/run_tests.sh (TODO 7): DONE — section [10b] mirrors the
+  mips64 section: expected.txt run-correctness (cross gcc -static or native,
+  QEMU_PPC64 overrides the runner like QEMU_MIPS), driver selection, the
+  grep/sort/calc examples, and gatebenches. ppc64le was also added to the
+  wide-pointer arch loop, the DRVARCH/TUIHOST host cases, and both cross
+  xspec loops (shim ABI, text buffer). bench/bench.sh learned the ppc64le
+  target (ALL_TARGETS, arg parsing, CC + qemu detection, native-arch match);
+  all 5 kernels pass. Verified standalone: section [10b] = 123 ok, 0 fail.
 - transpiler/fixpoint.sh (TODO 8): add the ppc64le self-host target.
 - Full suite + fixpoint on ppc64le; fix fallout (TODO 9).
 - CI (TODO 10): add a ppc64le job to .github/workflows/ci.yml pinned to
@@ -447,3 +454,71 @@ merge loop, `return f(3,4)+2`) segfaulted or hung.
 Fix: `mtctr 11; bctrl`. Verified: icall/ic2/ic3 probes return correct
 values; examples/sort.e -f matches x86_64 output; full suite 920/0 and
 expected.txt 117/117 on ppc64le.
+
+## 10. The peephole, the address sequence, FBOOL, DIVCONST (fixes, run-verified)
+
+Four bugs the bench suite and the last two expected.txt holdouts exposed;
+all fixed, all pinned here so they do not regress.
+
+### 10a. CD_CALLPAD: the MODSTK coalescer ate the ELFv2 LR dip
+
+The peephole's rule C merges adjacent CD_MODSTK pairs (+32 then −32 = 0,
+eliminated). A call's post-call restore sits immediately before the next
+call's pre-call dip, so two consecutive calls had their dips coalesced away
+and every callee's `std 0,16(1)` landed on the caller's live frame (matmul
+bench: a second matmul() call corrupted the caller's global a[0]).
+
+Fix: new opcode CD_CALLPAD = 161 (codegen.he). `ccallpadstk(k)` (codegen.e)
+emits it; the ppc64 lowering treats `(CD_MODSTK)||(CD_CALLPAD)` identically,
+but rule C only ever matches CD_MODSTK, so the dip survives. langc.e's
+`modstkpad(newsp)` wrapper picks the opcode per arch (ppc64 -> CD_CALLPAD,
+others keep plain CD_MODSTK — their pads are alignment-only and merging is
+harmless); all 10 callpad sites rewired from `modstk()` to `modstkpad()`.
+
+A value-based guard (sentinel offsets in modstkphys) was tried first and is
+wrong: markers cancel for the dangerous pair but break legitimate merges.
+
+### 10b. Absolute addressing: `ori`, not `addi`, for the final @l step
+
+The 6-instruction absolute-address sequence (section 2) ended with
+`addi reg, reg, sym@l` — addi SIGN-extends its 16-bit immediate, so any
+symbol whose @l half is >= 0x8000 had its address built 0x10000 low (matmul:
+a[] at 0x1016f360 was constructed as 0x1015f360, overlapping c[]; only
+surfaced at N=120 because smaller runs never touched the bad pages).
+
+Fix: `ori` (zero-extends) in all three gaddr helpers — gaddr_ppc64,
+gaddr_lab_ppc64, gaddr_lit_ppc64. Exact once the upper 48 bits are in place;
+the >2GB case cannot link a static executable anyway (relocation overflow).
+Note gas 2.42 silently downgrades @highest/@higher to the same ADDR16_HI
+relocation as @h — harmless here, the linker resolves each instruction in
+context. `la` is not accepted by this gas; do not reach for it.
+
+### 10c. CD_FBOOL: compare against 0.0, extract the EQ bit
+
+The first lowering emitted `fcmpu 0, 1, 1` — comparing f1 to itself, which
+always reports "equal", so every FP truthiness test read as false (fp_bool.e
+lost its !z branch; rc 22 instead of 42).
+
+Fix (codegen.e, CD_FBOOL):
+
+    li 11, 0; mtvsrd 0, 11      # f0 = +0.0 (raw bits of integer 0)
+    fcmpu 0, 1, 0               # value vs 0.0
+    mfcr 11, 128                # cr0 into bits 28-31
+    rlwinm 11, 11, 3, 1         # EQ bit is raw bit 29 -> rotate 3
+    xori 3, 11, 1               # invert EQ into "value != 0.0"
+
+Bit-exact under qemu: the EQ bit of cr0 from mfocrf-128 is raw bit 29
+(rlwinm SH=3); SH=2 would grab the GT/NE bit instead. f0 is conversion
+scratch and safe here.
+
+### 10d. CD_DIVCONST: `srdi`, not `srad`, for power-of-two constants
+
+xdivconst_ppc64 emitted `srad 3, 3, <l>` for division by 2^l — gas reads
+`srad rD, rA, <number>` as the REGISTER form and shifts by r3's OWN value
+(self-referential: ptrarith's `q - p` scaled by element size 8 became
+40 >> 40 = 0). The immediate form is `srdi` (and `sldi` for left shifts,
+which xmulreg_ppc64 already used).
+
+Fix: `srdi 3, 3, <l>`. Variable-count shifts (CD_SHL/CD_ASR/CD_SHR) keep
+the register forms `sld`/`srad`/`srd` — those are correct as emitted.
+Verified: ptrarith exits 42; expected.txt 117/117.
