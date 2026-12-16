@@ -2475,13 +2475,17 @@ func addimm_ppc64(dst:*char,src:*char,val:int)
 func gaddr_ppc64(reg:*char,name:*char,off:int)
 {
   /* reg = &name[+off]: the 6-instruction absolute-address sequence for a static
-     non-PIC executable (addis with an r0 base acts as li for @highest). */
+     non-PIC executable (addis with an r0 base acts as li for @highest).
+     The last step is ORI, not ADDI: addi sign-extends its 16-bit immediate,
+     so a @l part >= 0x8000 subtracted and landed the address 0x10000 low
+     (matmul bench: a[] at 0x1016f360 built as 0x1015f360, overlapping c[]).
+     ori zero-extends, exact once the upper 48 bits are in place. */
   ot("addis ");outstr(reg);outstr(", 0, ");outname(name);outstr("@highest");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@higher");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@h");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
-  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@l");nl();
+  ot("ori ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");outname(name);outstr("@l");nl();
   if(off)addimm_ppc64(reg,reg,off);
 }
 func gaddr_lab_ppc64(reg:*char,idx:int)
@@ -2489,26 +2493,29 @@ func gaddr_lab_ppc64(reg:*char,idx:int)
   /* reg = &.LF<idx>: the float-literal pool label (dumpfloats emits
      `.LF<i>: .double` in .rodata). Static non-PIC absolute-address sequence;
      `la` is not accepted by this gas. The @highest/@higher/@h/@l modifiers
-     resolve against a local .LF label (run-verified under qemu). */
+     resolve against a local .LF label (run-verified under qemu). The final
+     @l step is ORI so a low half >= 0x8000 is not sign-extended (see
+     gaddr_ppc64). */
   ot("addis ");outstr(reg);outstr(", 0, .LF");outdec(idx);outstr("@highest");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@higher");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@h");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
-  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@l");nl();
+  ot("ori ");outstr(reg);outstr(", ");outstr(reg);outstr(", .LF");outdec(idx);outstr("@l");nl();
 }
 func gaddr_lit_ppc64(reg:*char,off:int)
 {
   /* reg = &.L<stlab>[+off]: the string-literal pool base (dumplits emits it at
      printlab(stlab)). Static non-PIC absolute-address sequence; the
      @highest/@higher/@h/@l modifiers resolve against the local .L label the
-     same way they do for the .LF float-pool labels. */
+     same way they do for the .LF float-pool labels. Final @l step is ORI
+     (see gaddr_ppc64). */
   ot("addis ");outstr(reg);outstr(", 0, ");printlab(stlab);outstr("@highest");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@higher");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
   ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@h");nl();
   ot("sldi ");outstr(reg);outstr(", ");outstr(reg);outstr(", 16");nl();
-  ot("addi ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@l");nl();
+  ot("ori ");outstr(reg);outstr(", ");outstr(reg);outstr(", ");printlab(stlab);outstr("@l");nl();
   if(off)addimm_ppc64(reg,reg,off);
 }
 func framemem_ppc64(op:*char,reg:*char,off:int)
@@ -2559,7 +2566,8 @@ func xdivconst_ppc64(k:int)
   if(!k){error("division by zero");return ;}
   l=1;
   while(l<31)if(k==(1<<l))
-  {ot("srad 3, 3, ");outdec(l);nl();return ;}
+  {ot("srdi 3, 3, ");outdec(l);nl();return ;}   /* srdi, NOT srad: gas reads
+     `srad 3, 3, <imm>` as the register form and shifts by r3's own value */
   else l++;
   loadimm_ppc64("12",k);
   ol("divd 3, 3, 12");   /* quotient straight to RT=r3 */
@@ -2704,7 +2712,7 @@ func cd_write_ppc64(*scode:this)
   {if(this->arg>0)addimm_ppc64("3","3",this->arg);}
   else if(this->code==CD_DECREG)
   {if(this->arg>0)addimm_ppc64("3","3",0-this->arg);}
-  else if(this->code==CD_MODSTK)
+  else if((this->code==CD_MODSTK)||(this->code==CD_CALLPAD))
   {
     var int:a;
     a=this->arg;if(a<0)a=0-a;
@@ -2803,7 +2811,18 @@ func cd_write_ppc64(*scode:this)
     }
   }
   else if(this->code==CD_FBOOL)   /* (f1 != 0.0) */
-  {ol("fcmpu 0, 1, 1");ol("mfcr 11, 128");ol("rlwinm 11, 11, 2, 1");ol("xori 3, 11, 1");}
+  {
+    /* Compare the value against a materialized 0.0, not against itself:
+       fcmpu 0, 1, 1 always reports "equal", so every FP truthiness test
+       read as false (fp_bool.e lost the !z branch). li+mtvsrd puts the
+       raw bits of r11=0 into f0, which is +0.0. */
+    ol("li 11, 0");ol("mtvsrd 0, 11");
+    ol("fcmpu 0, 1, 0");
+    /* mfocrf 128 puts cr0 in bits 28-31; the EQ bit is raw bit 29, so
+       rotate left 3 lands it in bit 0 (MB=1 keeps it); xori inverts EQ
+       into "value != 0.0". Verified bit-exact under qemu. */
+    ol("mfcr 11, 128");ol("rlwinm 11, 11, 3, 1");ol("xori 3, 11, 1");
+  }
   else if(this->code==CD_FNEG)ol("fneg 1, 1");
   else if(this->code==CD_FINC){ol("fmr 3, 1");ol("li 2, 1");ol("mtvsrd 2, 2");ol("fcfid 2, 2");ol("fadd 1, 3, 2");}
   else if(this->code==CD_FDEC){ol("fmr 3, 1");ol("li 2, 1");ol("mtvsrd 2, 2");ol("fcfid 2, 2");ol("fsub 1, 3, 2");}
@@ -4120,6 +4139,13 @@ func cmodstk(k:int)
   var *scode:cd;
   cd=cg_getitem(ccg);
   cd->code=CD_MODSTK;
+  cd->arg=k;
+}
+func ccallpadstk(k:int)
+{
+  var *scode:cd;
+  cd=cg_getitem(ccg);
+  cd->code=CD_CALLPAD;
   cd->arg=k;
 }
 func zenter()

@@ -2552,6 +2552,24 @@ func modstk(newsp:int)
     return newsp;
   }
 }
+/* Stack-pointer adjustment for the callpad dip/restore around a call site.
+   On ppc64 these lower as CD_CALLPAD instead of CD_MODSTK: peephole rule C
+   merges adjacent CD_MODSTK pairs, and a call's post-call restore sits right
+   before the next call's pre-call dip -- merged, the two +/-32 cancel and the
+   32-byte ELFv2 LR dead zone disappears, so every callee's `std 0,16(1)`
+   lands on the caller's live frame (the matmul bench: a second call to
+   matmul() corrupted the caller's global `a[0]`). CD_CALLPAD lowers exactly
+   like CD_MODSTK on ppc64 but rule C never touches it. Other targets keep the
+   plain CD_MODSTK: their pads are alignment-only and merging is harmless. */
+func modstkpad(newsp:int)
+{
+  var int:k;
+  k=newsp-Zsp;
+  if(!k)return newsp;
+  if(target.arch==ARCH_PPC64)ccallpadstk(k);
+  else cmodstk(k);
+  return newsp;
+}
 /* `[]` local init: hold one element's parsed tree until the count (and so the
    frame slot) is known. A declaration cannot nest inside an initializer, so a
    single buffer is enough. */
@@ -5100,7 +5118,7 @@ func ct_FUNC(node:*enode,lval:*elval)
            write loop overruns it (error() does not stop execution on its own) */
         if((cint>6)||(cfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
         pad=callpad(cnt);
-        if(pad)Zsp=modstk(Zsp-pad);
+        if(pad)Zsp=modstkpad(Zsp-pad);
         j=cnt-1;rr=r;
         while(rr){k=treetocode(rr->l,&lval2);if(k)rvalue(&lval2);
           if(isfp(lval2.typ))fpush();else zpush();
@@ -5112,7 +5130,7 @@ func ct_FUNC(node:*enode,lval:*elval)
           else{margint(i*target.stackslot,ireg);ireg=ireg+1;}
         }
         zcall(l->leaf.idx->name,freg);   /* %al = #xmm regs (x86_64 varargs) */
-        Zsp=modstk(savezsp);
+        Zsp=modstkpad(savezsp);
       }
       else
       {
@@ -5122,7 +5140,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         nstack=cnt-target.nargreg;if(nstack<0)nstack=0;
         if(cnt>target.nargreg)pad=callpad(nstack);
         else pad=callpad(cnt);
-        if(pad)Zsp=modstk(Zsp-pad);
+        if(pad)Zsp=modstkpad(Zsp-pad);
         /* push each arg; a double is fpush'd as raw bits into its (word or
            16-byte) slot so the integer marshal loads it into the arg register
            unchanged -- riscv/mips always, x86_64/arm64 for variadic callees. */
@@ -5132,7 +5150,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         if(cnt>target.nargreg){marshal(target.nargreg);Zsp=modstk(Zsp+target.nargreg*target.stackslot);}
         else marshal(cnt);
         zcall(l->leaf.idx->name,0);
-        Zsp=modstk(savezsp);
+        Zsp=modstkpad(savezsp);
       }
     }
     else
@@ -5194,7 +5212,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       if((mcint>6)||(mfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
       savezsp2=Zsp;
       pad2=callpad(cnt2);
-      if(pad2)Zsp=modstk(Zsp-pad2);
+      if(pad2)Zsp=modstkpad(Zsp-pad2);
       mj=cnt2-1;rr2=r;
       while(rr2){k=treetocode(rr2->l,&lval2);if(k)rvalue(&lval2);
         if(isfp(lval2.typ))fpush();else zpush();
@@ -5214,7 +5232,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         else{margint(mi*target.stackslot,mireg);mireg=mireg+1;}
       }
       zcall(methodname,mfreg);
-      Zsp=modstk(savezsp2);
+      Zsp=modstkpad(savezsp2);
     }
     else
     {
@@ -5223,7 +5241,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         savezsp2=Zsp;
         if(cnt2>target.nargreg)pad2=callpad(cnt2-target.nargreg);
         else pad2=callpad(cnt2);
-        if(pad2)Zsp=modstk(Zsp-pad2);
+        if(pad2)Zsp=modstkpad(Zsp-pad2);
       }
       while(r)
       {
@@ -5258,7 +5276,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         if(cnt2>target.nargreg){marshal(target.nargreg);Zsp=modstk(Zsp+target.nargreg*target.stackslot);}
         else marshal(cnt2);
         zcall(methodname,0);
-        Zsp=modstk(savezsp2);
+        Zsp=modstkpad(savezsp2);
       }
       else
       {
@@ -5299,7 +5317,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       if(icnt>target.nargreg)
       error("this many arguments in an indirect call are not supported yet");
       ipad=callpad(icnt+1);
-      if(ipad)Zsp=modstk(Zsp-ipad);
+      if(ipad)Zsp=modstkpad(Zsp-ipad);
       if(treetocode(l,&lval2))rvalue(&lval2);   /* callee address */
       zpush();
       irr=r;
@@ -5314,7 +5332,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       }
       marshal(icnt);
       icall(icnt*target.stackslot);
-      Zsp=modstk(isavezsp);
+      Zsp=modstkpad(isavezsp);
     }
     else
     {

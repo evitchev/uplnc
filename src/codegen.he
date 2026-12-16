@@ -169,6 +169,7 @@
 #define CD_PARAM   158 /* promote-locals marker after the arg spills: promotable parameter at arg(fp); if promoted, becomes its register init load */
 #define CD_FDROP   160 /* i386 x87 only: pop st0, a discarded FP value */
 #define CD_PROMSTART 159 /* -g: label after parameter spills/promotion loads; parameter locations start here */
+#define CD_CALLPAD 161 /* sp adjust around a call that must survive the peephole (ppc64 ELFv2 LR dead-zone dip/restore): lowers like CD_MODSTK but peephole rule C never merges it, or a call's restore would cancel the next call's dip and the callee's LR store would land on the caller's locals */
 #define FCMP_EQ 0
 #define FCMP_NE 1
 #define FCMP_GT 2
