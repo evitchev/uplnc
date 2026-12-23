@@ -1151,10 +1151,28 @@ What turns a teaching compiler into something you'd build a project with:
       which CI's two test jobs now do (so `[12]`'s debugger checks run
       there too). Every child the shim starts now gets SIGPIPE's default
       back. Every wait runs against a monotonic clock (`tsh_clock`; a
-      review found the first version counting records, not time). Next:
-      slice 2b, breakpoints and stepping in the editor, then 2c, the watch
-      and call-stack windows; IDE.md §7.1 lists all the IDE's outstanding
-      work.
+      review found the first version counting records, not time).
+    - ✅ **Phase 2 slice 2b: the debugger in the editor** (2026-12).
+      Ctrl-F8 sets a breakpoint, its line red; F7, F8 and F4 trace into,
+      step over and run to the cursor, Ctrl-F9 runs or continues, and
+      Ctrl-F2 resets. The first of them builds (every build now carries
+      `-g`), starts gdb with every breakpoint, and starts the program. The
+      line it stops at is lit, in whichever file, which opens; stepping off
+      the end of main ends the program. The program's own terminal is the
+      Output pane, and keys go to it while it runs (Ctrl-C breaks in).
+      `debug.e` holds the session; the shim's new `tsh_pollv` lets the
+      editor wait on the keyboard, gdb and the program at once; and
+      breakpoints and the execution line are buffer marks that move with
+      the text. An edit since the build asks "Source modified, rebuild?".
+      With no breakpoint set Ctrl-F9 runs as before, and without gdb the
+      debugger keys say why. Tests: marks in `buftest` on all five
+      backends, `tsh_pollv` in `shimtest`, and seven pseudo-terminal
+      sessions in `[16]`, read through `screen.py --bg`. Found on the way:
+      off the strict targets `langc` aligns 8-byte globals to 4 bytes
+      (`.comm x,8,4`), which hides every pointer they hold from
+      LeakSanitizer (IDE.md §7, slice 2b's findings). Next: slice 2c, the
+      watch and call-stack windows; IDE.md §7.1 lists all the IDE's
+      outstanding work.
 - 💭 Module/namespace system; package layout
 - ✅ Robustness: the original compiler can loop or corrupt memory on malformed
   input — add limits / graceful errors. Fixed so far: non-constant array

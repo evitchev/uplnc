@@ -1,0 +1,38 @@
+/* debug.he: the IDE's debugger (IDE.md section 4, slice 2b) -- one gdb
+   session (gdb.he) run for the editor: breakpoints by file and line,
+   running and stepping the program, where it stopped and why, and what it
+   wrote on its own terminal, kept as the console the Output pane shows.
+
+   The editor owns the screen and this unit the session. dgstate says what
+   the program is doing. While a session is up, the editor waits on the two
+   descriptors dgfds gives as well as the keyboard, and calls dgpump, which
+   reads whatever has come; when the program stops, or the session ends,
+   dgpump fills dgfile, dgline and dgwhy and sets dgnew, which the editor
+   clears once it has shown the stop. Keys typed while the program runs go
+   to it through dgtype. */
+
+#define DG_NONE 0        /* no session */
+#define DG_IDLE 1        /* gdb is up; the program has not started */
+#define DG_STOPPED 2     /* the program is paused: at dgfile:dgline if dgfile */
+#define DG_RUNNING 3     /* the program is running */
+
+/* how dgrun moves the program */
+#define DG_CONT 1        /* run it, or let it continue (Ctrl-F9) */
+#define DG_STEP 2        /* one line, into calls (F7, Trace into) */
+#define DG_NEXT 3        /* one line, over calls (F8, Step over) */
+#define DG_TO 4          /* on to file:line (F4, Go to cursor) */
+
+#define DG_WHY 160       /* dgwhy's size */
+
+func dgbegin(prog:*char,args:*char); /* start gdb for prog: 0, or -1 (dgwhy) */
+func dgbreak(file:*char,line:int);   /* a breakpoint: gdb's number, or -1 */
+func dgunbreak(file:*char,line:int); /* remove it: 0, or -1 */
+func dgclear();                      /* remove every breakpoint */
+func dgrun(how:int,file:*char,line:int); /* move the program: 0, or -1 */
+func dgpump();                       /* read what came: 1 if the screen changed */
+func dgfds(fds:*int);                /* gdb's output and the program's terminal */
+func dgtype(s:*char,n:int);          /* keys for the program */
+func dgend();                        /* end the session (gdb kills the program) */
+func dgcount();                      /* console lines, the unfinished one included */
+func dgcline(i:int):*char;           /* console line i, oldest first */
+func dgreason():*char;               /* why it stopped, or how it ended */

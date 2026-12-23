@@ -1,7 +1,8 @@
 # A Turbo-style IDE in UPLNC — feasibility assessment and design plan
 
 Assessed 2026-07. Status: **in progress; phase 1 landed, phase 2 begun**
-(slice 1a 2026-08, slice 1b 2026-10, slice 1c 2026-11; slice 2a 2026-11) —
+(slice 1a 2026-08, slice 1b 2026-10, slice 1c 2026-11; slice 2a 2026-11,
+slice 2b 2026-12) —
 this document records the settled design and its implementation progress (the
 ROADMAP links here from the M6 tooling item). The goal: a full-screen text-mode
 IDE in the spirit
@@ -93,9 +94,10 @@ the ABI directly. The command translation is:
 | Turbo key | gdb/MI |
 |---|---|
 | Ctrl-F8 toggle breakpoint | `-break-insert file:line` / `-break-delete` |
-| F7 step into / F8 step over | `-exec-step` / `-exec-next` |
-| F4 run to cursor | `-exec-until file:line` |
+| F7 step into / F8 step over | `-exec-step` / `-exec-next` (then `-exec-finish` out of code with no source) |
+| F4 run to cursor | `-break-insert -t file:line`, then run or continue |
 | Ctrl-F9 run | `-exec-run` / `-exec-continue` |
+| Ctrl-F2 program reset | `-gdb-exit` (gdb kills the program) |
 | Watch window | `-var-create`, `-data-evaluate-expression` |
 | Call-stack window | `-stack-list-frames` |
 
@@ -351,10 +353,73 @@ Found while writing slice 1a, both worth knowing before phase 1 continues:
        master reads a hangup whenever no program holds it.
      - CI's runners had no gdb, so `[12]`'s debugger checks never ran
        there; the two test jobs now install it.
-   - **Next**: slice 2b, the debugger in the editor -- the breakpoint
-     margin (Ctrl-F8), F7/F8/F4 and the execution line, the program's
-     terminal as a console pane; then 2c, the watch and call-stack windows.
-     §7.1 lists everything outstanding.
+   - ✅ **Slice 2b: the debugger in the editor** (2026-12). `debug.e`
+     runs one gdb session for the editor (`debug.he`): breakpoints by file
+     and line, moving the program, where it stopped and why, and the
+     console. Ctrl-F8 sets or clears a breakpoint on the cursor's line,
+     which turns red across the screen -- Turbo marked the line itself, so
+     no column is given up to a margin. F7 traces into calls, F8 steps
+     over them, F4 runs to the cursor (by a temporary breakpoint, so it
+     stops there from any frame, where `-exec-until` stays in the current
+     one), Ctrl-F9 runs or continues, and Ctrl-F2 resets. With no session,
+     the first of them builds the program, starts gdb, gives it every
+     breakpoint, and starts the program, F7 and F8 at main's first line.
+     The line it stops at is lit cyan, the execution line, in whichever
+     file that is, which opens if it is not the one shown. A step that
+     ends where there is no source here -- off the end of main into the C
+     library -- is finished out of it, so stepping off main ends the
+     program, as in Turbo; a stop without source for any other reason
+     (Ctrl-C during a read) shows the innermost frame that has source and
+     says where it really is. Every build now carries `-g`.
+     The program runs on its own terminal, which the Output pane shows,
+     in the message pane's place (Compile/Messages and Debug/Output
+     switch it). While it runs, keys go to it as a terminal sends them,
+     so Ctrl-C breaks into it by its terminal's own SIGINT; its arguments
+     (Run/Arguments) split as Run splits them. The event loop waits on
+     the keyboard, gdb's output and the program's terminal at once,
+     through the shim's new `tsh_pollv`. Breakpoints and the execution
+     line are marks on the buffer's lines (`buf.he`), which the
+     primitives move with the text, so they stay on their statements
+     through any edit, undo and redo; those of files not open are kept by
+     path. An edit since the build (the buffers' shared change count,
+     `bfgen`) makes the next debugger key ask "Source modified,
+     rebuild?". With no breakpoint set, Ctrl-F9 runs the program as
+     before, on the IDE's own terminal; without gdb the debugger keys say
+     why, and Ctrl-F9 runs the program past its breakpoints.
+     Tests: `buftest.e` moves marks through every primitive, undo and
+     redo on all five backends; `shimtest.e` proves `tsh_pollv` on every
+     backend with a toolchain; `screen.py --bg` shows each cell's
+     background, so `[16]` can see which lines are lit in seven sessions
+     on a pseudo-terminal: stepping in and out and off main's end; a
+     breakpoint, running to it and on, and the Output pane; input and
+     arguments, Ctrl-C and reset; F4, an edit moving the execution line,
+     and the rebuild question; no gdb; a breakpoint in a project's other
+     unit, whose stop opens it; and Alt-X while the program runs, gdb and
+     the program both gone. Four deliberate bugs in the debugger each
+     fail the session aimed at them, and five of six in the marks fail
+     `buftest` (the survivor drops the change count's restore on a load
+     that fails mid-read). A whole debug session is leak-free under
+     LeakSanitizer, once it can see the IDE's globals (below).
+   - **Findings**: none in the language; at the boundary again, and one in
+     the toolchain.
+     - gdb reports its stop at a temporary breakpoint on main as
+       `breakpoint-hit`, like any other; only `disp="del"` tells the IDE's
+       own apart, and the IDE says nothing for those.
+     - Stepping off the end of main stops in `__libc_start_main`, which
+       has no source; one `-exec-finish` from there lets the program exit.
+     - With gdb's startup shell off, it splits the arguments at blanks and
+       keeps quotes as text. So the shell stays on, each argument goes to
+       it in single quotes, and `set args` travels as one MI string
+       (`-interpreter-exec console`): the program sees what Run gives it.
+     - The execution line had to be a mark too: kept as a line number, an
+       Enter above it lit the wrong line.
+     - LeakSanitizer reported the IDE's global buffers as leaked. `langc`
+       gives 8-byte globals 4-byte alignment (`.comm x,8,4`) except on the
+       strict targets, and LSan looks for pointers only at aligned
+       addresses, so it never saw them. With the check's assembly aligned
+       to 8, a whole session -- breakpoints, steps, the program's end, a
+       reset, quitting with a session up -- reports nothing.
+   - **Next**: slice 2c, the watch and call-stack windows (§7.1).
 4. **Phase 3**: overlapping/resizable windows, language profiles, help
    viewer from external files.
 5. **Phase 4 (optional)**: native ptrace backend, x86_64 first.
@@ -364,18 +429,6 @@ Found while writing slice 1a, both worth knowing before phase 1 continues:
 Everything this plan still calls for, roughly in the order it would be
 built, with where each item's design is:
 
-- **Slice 2b: the debugger in the editor.**
-  - The breakpoint margin: Ctrl-F8 toggles a breakpoint on the cursor line
-    (`-break-insert` / `-break-delete`).
-  - F7 step into, F8 step over, F4 run to cursor (`-exec-step`,
-    `-exec-next`, `-exec-until`), and Ctrl-F9 running or continuing the
-    program under gdb (`-exec-run` / `-exec-continue`).
-  - The execution line, highlighted where the program stopped.
-  - The program's terminal as a console pane.
-
-  The event loop then waits on the keyboard, gdb's records, the program's
-  terminal, child status and resizes at once (§4). Without gdb the IDE must
-  stay a full editor and builder (§8).
 - **Slice 2c: the watch and call-stack windows** (`-var-create` and
   `-data-evaluate-expression`; `-stack-list-frames`).
 - **Left from phase 1** (slice 1c's "Not yet"):

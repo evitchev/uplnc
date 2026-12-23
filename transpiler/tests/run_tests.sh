@@ -2730,7 +2730,8 @@ fi
 # contiguously in the stream even though the user plainly sees it.
 if [ -n "$TUIHOST" ] && command -v python3 >/dev/null \
         && hostbuild "$TMPD/uplnc_ed" ../ide/ed.e ../ide/menu.e ../ide/build.e \
-            ../ide/buf.e ../ide/tui.e ../ide/tshim.c >/dev/null 2>&1; then
+            ../ide/buf.e ../ide/tui.e ../ide/debug.e ../ide/gdb.e ../ide/mi.e \
+            ../ide/tshim.c >/dev/null 2>&1; then
     printf 'alpha\nbeta\ngamma\n' > "$TMPD/uplnc_ed_edit.txt"
     # type X at the top, move to the end of the last line, open a new line,
     # type "new", save with F2, quit with Alt-X
@@ -2843,7 +2844,7 @@ open(sys.argv[1],'w').write(''.join('line%02d\n'%i for i in range(60)))" \
     python3 tests/screen.py 24x80 --snap 2 < "$TMPD/uplnc_ed_menu.bin" \
         > "$TMPD/uplnc_ed_menu2.screen"
     if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_ed_menu.err" \
-            && grep -q '^ *File  Edit  Search  Run  Compile  Project$' "$TMPD/uplnc_ed_menu1.screen" \
+            && grep -q '^ *File  Edit  Search  Run  Compile  Project  Debug$' "$TMPD/uplnc_ed_menu1.screen" \
             && grep -q 'x Open\.\.\. *F3 x' "$TMPD/uplnc_ed_menu1.screen" \
             && grep -q 'x Exit *Alt-X x' "$TMPD/uplnc_ed_menu1.screen" \
             && grep -q 'x Undo *Alt-BkSp x' "$TMPD/uplnc_ed_menu2.screen" \
@@ -3071,21 +3072,23 @@ open(sys.argv[1],'w').write(''.join('line%02d\n'%i for i in range(60)))" \
     fi
     # Opened from the Project menu this time, with the error in a unit that
     # is not open: F9 lands in util.e at it. After Close project, F9 builds
-    # the open file alone again, and main.e cannot link without util.e.
+    # the open file alone again, and main.e cannot link without util.e; with
+    # -g the linker names the line of the call, and F9 lands there.
     printf 'func twice(x:int)\n{\n  return x+;\n}\n' > "$TMPD/uplnc_prj/util.e"
     UPLNC_DRIVER="$DRIVER" python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 \
         "a:$TMPD/uplnc_prj/main.e" w:1b70 w:6f \
         w:$(edhex "$TMPD/uplnc_prj/app.prj") w:0d w:1b5b32307e \
-        "u:Build failed" w:1b78 2>/dev/null \
+        "u:Error:" w:1b78 2>/dev/null \
         | python3 tests/screen.py 24x80 > "$TMPD/uplnc_ed_prj3.screen"
     printf 'func twice(x:int)\n{\n  return x+x;\n}\n' > "$TMPD/uplnc_prj/util.e"
     UPLNC_DRIVER="$DRIVER" python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 \
-        "a:$TMPD/uplnc_prj/app.prj" w:1b70 w:63 w:1b5b32307e "u:Build failed" \
-        w:1b78 2>/dev/null \
+        "a:$TMPD/uplnc_prj/app.prj" w:1b70 w:63 w:1b5b32307e \
+        "u:undefined reference" w:1b78 2>/dev/null \
         | python3 tests/screen.py 24x80 > "$TMPD/uplnc_ed_prj4.screen"
     if grep -q '^  return x+;$' "$TMPD/uplnc_ed_prj3.screen" \
             && grep -q '^ L3 C12  *util\.e:3: Error' "$TMPD/uplnc_ed_prj3.screen" \
-            && grep -q '^ L1 C1  *Build failed' "$TMPD/uplnc_ed_prj4.screen"; then
+            && grep -q '^ L4 C1  *main\.e:4: undefined reference to .twice' \
+                "$TMPD/uplnc_ed_prj4.screen"; then
         ok "editor jumps to an error in another unit; Close project ends it"
     else
         bad "editor project error jump / close"
@@ -3185,7 +3188,7 @@ else
     echo "  skip - editor tests need python3 and a native build"
 fi
 
-echo "[16] IDE debugger: the gdb/MI parser and a gdb session"
+echo "[16] IDE debugger: the gdb/MI parser, a gdb session, and the debugger in the editor"
 # The MI parser is pure logic, and gdb.e's line assembly and record queue can
 # be fed through a pipe, so both are proved on every backend with a
 # toolchain: mitest.e parses real and malformed records, gdbtest.e without
@@ -3254,6 +3257,205 @@ else
     else
         bad "gdb session: building gdbprog or gdbtest"
     fi
+fi
+# The debugger in the editor (slice 2b), driven on a pseudo-terminal like
+# [15]. dbgshot prints snapshot N's screen; dbglit says whether screen row R
+# of snapshot N is lit all across in background colour C (screen.py --bg:
+# 1 red for a breakpoint, 6 cyan for the execution line); dbgnlit counts
+# the text rows (1-14, above an open pane's cyan rule) in colour C.
+dbghex() { printf '%s' "$1" | od -An -tx1 | tr -d ' \n'; }
+dbgshot() { python3 "$TDIR/tests/screen.py" 24x80 --snap "$2" < "$1"; }
+dbglit() {
+    [ "$(python3 "$TDIR/tests/screen.py" 24x80 --snap "$2" --bg < "$1" \
+        | sed -n "$(($3 + 1))p")" = "$(printf '%080d' 0 | tr 0 "$4")" ]
+}
+dbgnlit() {
+    python3 "$TDIR/tests/screen.py" 24x80 --snap "$2" --bg < "$1" \
+        | sed -n 2,15p | grep -c "^$3"
+}
+DBGDIR="$TMPD/uplnc dbg dir"
+mkdir -p "$DBGDIR"
+# g=add(2,3) at line 8 (main's first statement), the printf at 9
+cat > "$DBGDIR/dbg.e" <<'EOF'
+var g:int;
+func add(a:int,b:int)
+{
+  return a+b;
+}
+func main()
+{
+  g=add(2,3);
+  printf("g=%d\n",g);
+  return g;
+}
+EOF
+# prints its arguments, then "<" and each byte it reads; blocks at line 10
+cat > "$DBGDIR/dbgin.e" <<'EOF'
+func main(argc:int,argv:**char)
+{
+  var c:int;
+  printf("argc=%d [%s] [%s]\n",argc,argv[1],argv[2]);
+  c=getchar();
+  while(c!=0-1)
+  {
+    if(c==10)printf("<\n");
+    else printf("<%c",c);
+    c=getchar();
+  }
+  return 7;
+}
+EOF
+cp "$DBGDIR/dbg.e" "$DBGDIR/dbg.orig"
+F8=1b5b31397e; F7=1b5b31387e; F4=1b5b31347e; CF9=1b5b32303b357e
+CF8=1b5b31393b357e; CF2=1b5b313b3551; DN=1b5b42; AX=1b78
+DN8="w:$DN w:$DN w:$DN w:$DN w:$DN w:$DN w:$DN w:$DN"
+# No gdb: the debugger keys say why, and with a breakpoint set Ctrl-F9
+# still runs the program, as it would without one.
+if [ -n "$TUIHOST" ] && [ -x "$TMPD/uplnc_ed" ]; then
+    # shellcheck disable=SC2086
+    UPLNC_GDB=/nonexistent/gdb UPLNC_DRIVER="$DRIVER" \
+        python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbg.e" \
+        w:$F8 "u:Cannot start gdb" s $DN8 w:$CF8 w:$CF9 "u:Exit code 5" s w:$AX \
+        > "$TMPD/uplnc_dbg5.bin" 2> "$TMPD/uplnc_dbg5.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg5.err" \
+            && dbgshot "$TMPD/uplnc_dbg5.bin" 1 | grep -q 'Cannot start gdb' \
+            && dbgshot "$TMPD/uplnc_dbg5.bin" 2 | grep -q 'L9 C1  *Exit code 5'; then
+        ok "debugger without gdb: F8 says so, Ctrl-F9 runs past a breakpoint"
+    else
+        bad "debugger without gdb"
+    fi
+fi
+if [ -z "$TUIHOST" ] || [ ! -x "$TMPD/uplnc_ed" ]; then
+    echo "  skip - the editor was not built"
+elif ! command -v gdb >/dev/null; then
+    echo "  skip - no gdb on host"
+else
+    export UPLNC_DRIVER="$DRIVER"
+    # F8 starts at main's first line; F7 goes into add; F8 comes back out,
+    # finishing line 8; F8 steps on; F8 off the end of main ends the program
+    # (not a stop in the C library). The execution line is the one cyan row.
+    # shellcheck disable=SC2086
+    python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbg.e" \
+        w:$F8 "u:F7 Trace" s w:$F7 "u:L4 " s w:$F8 "u:L9 " s w:$F8 "u:L10 " s \
+        w:$F8 "u:Exit code 5" s w:$AX \
+        > "$TMPD/uplnc_dbg1.bin" 2> "$TMPD/uplnc_dbg1.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg1.err" \
+            && dbgshot "$TMPD/uplnc_dbg1.bin" 1 | grep -q 'L8 C1  *F7 Trace' \
+            && dbglit "$TMPD/uplnc_dbg1.bin" 1 8 6 \
+            && dbglit "$TMPD/uplnc_dbg1.bin" 2 4 6 \
+            && dbglit "$TMPD/uplnc_dbg1.bin" 3 9 6 \
+            && dbglit "$TMPD/uplnc_dbg1.bin" 4 10 6 \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg1.bin" 4 6)" = 1 ] \
+            && dbgshot "$TMPD/uplnc_dbg1.bin" 5 | grep -q 'L10 C1  *Exit code 5' \
+            && dbgshot "$TMPD/uplnc_dbg1.bin" 5 | grep -q '^ g=5$' \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg1.bin" 5 6)" = 0 ]; then
+        ok "debugger: F8 stops in main, F7 steps into a call, F8 out and off main's end"
+    else
+        bad "debugger F7/F8 stepping"
+    fi
+    # Ctrl-F8 lights line 9 red; Ctrl-F9 runs to it (the execution line
+    # wins); Ctrl-F9 runs on to the end, its output in the Output pane.
+    # shellcheck disable=SC2086
+    python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbg.e" \
+        $DN8 w:$CF8 p s w:$CF9 "u:Breakpoint" s w:$CF9 "u:Exit code 5" s w:$AX \
+        > "$TMPD/uplnc_dbg2.bin" 2> "$TMPD/uplnc_dbg2.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg2.err" \
+            && dbglit "$TMPD/uplnc_dbg2.bin" 1 9 1 \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg2.bin" 1 1)" = 1 ] \
+            && dbgshot "$TMPD/uplnc_dbg2.bin" 2 | grep -q 'L9 C1  *Breakpoint' \
+            && dbglit "$TMPD/uplnc_dbg2.bin" 2 9 6 \
+            && dbgshot "$TMPD/uplnc_dbg2.bin" 3 | grep -q 'qq Output qq' \
+            && dbgshot "$TMPD/uplnc_dbg2.bin" 3 | grep -q '^ g=5$' \
+            && dbglit "$TMPD/uplnc_dbg2.bin" 3 9 1; then
+        ok "debugger: a red breakpoint line, Ctrl-F9 to it, then to the end and its output"
+    else
+        bad "debugger breakpoint and Output pane"
+    fi
+    # Keys go to the running program on its own terminal (and its arguments
+    # split as Run splits them); Ctrl-C breaks into it inside the C
+    # library's read, which shows as its caller's line; Ctrl-F2 resets.
+    # shellcheck disable=SC2086
+    python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbgin.e" \
+        w:1b72 w:61 w:$(dbghex 'one "two  words"') w:0d w:$F8 "u:F7 Trace" \
+        w:$CF9 "u:argc=3" w:$(dbghex zq) w:0d "u:<z<q<" s w:03 "u:SIGINT" s \
+        w:$CF2 "u:Program reset" s w:$AX \
+        > "$TMPD/uplnc_dbg3.bin" 2> "$TMPD/uplnc_dbg3.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg3.err" \
+            && dbgshot "$TMPD/uplnc_dbg3.bin" 1 | grep -q 'argc=3 \[one\] \[two  words\]' \
+            && dbgshot "$TMPD/uplnc_dbg3.bin" 1 | grep -q '^ zq$' \
+            && dbgshot "$TMPD/uplnc_dbg3.bin" 1 | grep -q 'Running: keys go to the program' \
+            && dbgshot "$TMPD/uplnc_dbg3.bin" 2 | grep -q 'L10 C1  *Program received SIGINT' \
+            && dbglit "$TMPD/uplnc_dbg3.bin" 2 10 6 \
+            && dbgshot "$TMPD/uplnc_dbg3.bin" 3 | grep -q 'Program reset' \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg3.bin" 3 6)" = 0 ]; then
+        ok "debugger: keys and arguments reach the program, Ctrl-C breaks in, Ctrl-F2 resets"
+    else
+        bad "debugger program input, Ctrl-C, reset"
+    fi
+    # F4 runs to the cursor's line; an Enter above it moves the execution
+    # line down with its text; the next step asks to rebuild, and Y does
+    # (saving the edit), starting again at main.
+    # shellcheck disable=SC2086
+    python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbg.e" \
+        $DN8 w:$F4 "u:F7 Trace" s w:1b5b48 w:0d p s w:$F8 "u:Source modified" s \
+        w:79 "u:F7 Trace" s w:$AX \
+        > "$TMPD/uplnc_dbg4.bin" 2> "$TMPD/uplnc_dbg4.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg4.err" \
+            && dbgshot "$TMPD/uplnc_dbg4.bin" 1 | grep -q 'L9 C1  *F7 Trace' \
+            && dbglit "$TMPD/uplnc_dbg4.bin" 1 9 6 \
+            && dbglit "$TMPD/uplnc_dbg4.bin" 2 10 6 \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg4.bin" 2 6)" = 1 ] \
+            && dbgshot "$TMPD/uplnc_dbg4.bin" 3 | grep -q 'Source modified, rebuild?' \
+            && dbgshot "$TMPD/uplnc_dbg4.bin" 4 | grep -q 'L8 C1  *F7 Trace' \
+            && dbglit "$TMPD/uplnc_dbg4.bin" 4 8 6 \
+            && [ -z "$(sed -n 9p "$DBGDIR/dbg.e")" ]; then
+        ok "debugger: F4 to the cursor, the execution line follows an edit, Y rebuilds"
+    else
+        bad "debugger F4, edit, rebuild"
+    fi
+    cp "$DBGDIR/dbg.orig" "$DBGDIR/dbg.e"
+    # A project: a breakpoint set in other.e, which is then left for main.e,
+    # is still given to gdb, and the stop opens other.e at it (by its
+    # relative name, as the IDE runs in the project's directory).
+    DBGPRJ="$DBGDIR/prj"
+    mkdir -p "$DBGPRJ"
+    printf 'func twice(x:int);\nfunc main()\n{\n  printf("r=%%d\\n",twice(21));\n  return 0;\n}\n' \
+        > "$DBGPRJ/main.e"
+    printf 'func twice(x:int)\n{\n  var y:int;\n  y=x+x;\n  return y;\n}\n' \
+        > "$DBGPRJ/other.e"
+    printf 'main.e\nother.e\n' > "$DBGPRJ/app.prj"
+    # shellcheck disable=SC2086
+    (cd "$DBGPRJ" && python3 "$TDIR/tests/ptyrun.py" "$TMPD/uplnc_ed" 24x80 a:app.prj \
+        w:1b4f52 w:$(dbghex other.e) w:0d p w:$DN w:$DN w:$DN w:$CF8 \
+        w:1b4f52 w:$(dbghex main.e) w:0d p s w:$CF9 "u:Breakpoint" s \
+        w:$CF9 "u:Exit code 0" s w:$AX) \
+        > "$TMPD/uplnc_dbg6.bin" 2> "$TMPD/uplnc_dbg6.err"
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg6.err" \
+            && dbgshot "$TMPD/uplnc_dbg6.bin" 1 | head -1 | grep -q 'main\.e$' \
+            && [ "$(dbgnlit "$TMPD/uplnc_dbg6.bin" 1 1)" = 0 ] \
+            && dbgshot "$TMPD/uplnc_dbg6.bin" 2 | head -1 | grep -q ' other\.e$' \
+            && dbgshot "$TMPD/uplnc_dbg6.bin" 2 | grep -q 'L4 C1  *Breakpoint' \
+            && dbglit "$TMPD/uplnc_dbg6.bin" 2 4 6 \
+            && dbgshot "$TMPD/uplnc_dbg6.bin" 3 | grep -q '^ r=42$' \
+            && dbglit "$TMPD/uplnc_dbg6.bin" 3 4 1; then
+        ok "debugger: a breakpoint in a file not open, and the stop opens it"
+    else
+        bad "debugger project breakpoint in another unit"
+    fi
+    # Alt-X while the program runs ends the session -- gdb and the program
+    # both gone -- and the IDE exits with the terminal restored.
+    # shellcheck disable=SC2086
+    python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 "a:$DBGDIR/dbgin.e" \
+        w:$F8 "u:F7 Trace" w:$CF9 "u:Running" w:$AX \
+        > "$TMPD/uplnc_dbg7.bin" 2> "$TMPD/uplnc_dbg7.err"
+    sleep 1
+    if grep -q 'RC=0 TERMIOS_RESTORED=True' "$TMPD/uplnc_dbg7.err" \
+            && ! pgrep -f "$DBGDIR/dbgin" >/dev/null; then
+        ok "debugger: Alt-X while the program runs ends gdb and the program, then quits"
+    else
+        bad "debugger quit while running"
+    fi
+    unset UPLNC_DRIVER
 fi
 
 echo
