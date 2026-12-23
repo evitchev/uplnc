@@ -114,6 +114,7 @@ fnptr 42
 fnptr_nest 42
 fnptr_promote 42
 fnptr_spill 42
+fnptr_types 42
 varargs 42
 vararg_fp 42
 method_typed 42

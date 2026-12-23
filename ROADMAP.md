@@ -807,6 +807,17 @@ What turns a teaching compiler into something you'd build a project with:
     address PUSH (no matching POP), mispairing it with a later operand POP so
     the indirect call jumped through garbage (SIGSEGV). Both passes now treat
     `CD_ICALL` like `CD_ZCALL`; `fnptr_promote`/`fnptr_spill` regression tests.
+    Follow-up (2026-12): a bare function name used as a value kept the
+    function's *return* type, so wherever that type changes the code the
+    address went wrong -- a `double` function's address was converted from
+    a double (`h=dd;` stored garbage, and a call through `h` crashed),
+    passed down the FP argument path, and compared as a double, on all five
+    targets; on i386 a `long long` function's name compared as a 64-bit
+    pair. `rvalue()` and `cttype()` now type the bare name as an `int`, as
+    `&f` already gave the plain address. No tracked unit changes on any
+    target, with or without `-g`; the `fnptr_types` golden test checks
+    every return type stored, passed, compared, tested and chosen by `?:`,
+    and fails on every backend without the fix.
   - ✅ **Variadic functions** — `func f(a:int,...)` can now be *defined*, not
     just called: `vastart()` in the body yields a `*int` to the first variadic
     argument, and the varargs are word-size values at `p[0]`, `p[1]`, ....
@@ -1012,12 +1023,9 @@ What turns a teaching compiler into something you'd build a project with:
     has no type to go by: the design question is how a program says what
     it calls (a typed function-pointer declaration, or a type written at
     the call). The IDE's case is in IDE.md §6: handler tables whose
-    handlers return pointers. **Bug found while writing this entry**: the
-    bare name of a `double`-returning function, used as a value, is
-    converted as though the address were a `double`, on all five targets
-    -- `h=dd;` stores garbage, and a call through `h` jumps to it (a
-    SIGSEGV on x86_64). `&dd`, and the bare name of a function of any other
-    return type, give the address.
+    handlers return pointers. A bug found while writing this entry, a bare
+    function name typed as what the function returns, is fixed (see
+    Function pointers above).
 - ✅ A written **language specification v0** — [`LANGUAGE.md`](LANGUAGE.md)
   defines the current preprocessor and lexical rules, prefix type grammar,
   target data models, declarations, functions and methods, control flow,
