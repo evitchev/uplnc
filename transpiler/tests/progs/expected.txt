@@ -47,6 +47,7 @@ float_global 42
 float_arith 42
 float_fromint 42
 global_double 42
+global_align 42
 double_array 42
 double_ptr 42
 double_array_write 42

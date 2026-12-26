@@ -7243,14 +7243,26 @@ func dumpglbs()
       comma();
       s=gettsize(lst->sym.type);
       outdec(s);
-      /* .comm alignment: char stays byte-aligned; everything else gets word
-         alignment on strict targets (mips ld/sd fault otherwise), else 4. */
-      if(lst->sym.type==T_CHAR)outasm(",1");
-      else if(target.strictalign){comma();outdec(target.wordsize);}
-      else outasm(",4");
+      comma();
+      outdec(commalign(lst->sym.type));
       nl();
     }
   }
+}
+/* the alignment a global's .comm asks for. A char stays byte-aligned. Anything
+   else is aligned to the word, where the target loads its words and pointers
+   whole -- mips faults on a misaligned ld/sd, riscv may trap to emulate one --
+   and where LeakSanitizer looks for pointers (4-aligned 8-byte globals hid the
+   heap blocks they pointed to, which it then reported as leaked). A 64-bit
+   scalar, or an array of them, is aligned to 8 on i386 too. */
+func commalign(t:int)
+{
+  var int:e;
+  if(t==T_CHAR)return 1;
+  e=t;
+  while((e>=F_TYPE)&&(e<typptr)&&(typtab[e].sort==V_ARR))e=typtab[e].type;
+  if((e==T_DOUBLE)||is64(e))return 8;
+  return target.wordsize;
 }
 /* one scalar element of type elem: byte types MUST emit one byte -- a .quad
    would put the value at the wrong end of the symbol on a big-endian target

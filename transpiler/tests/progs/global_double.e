@@ -1,4 +1,4 @@
-/* slice 5: global doubles (.comm name,8,4) store/load and arithmetic.  20.0+22.0 -> 42. */
+/* slice 5: global doubles (.comm name,8,8) store/load and arithmetic.  20.0+22.0 -> 42. */
 var double:g;
 func main()
 {

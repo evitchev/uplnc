@@ -154,6 +154,24 @@ carried four more backends — arm64/riscv64/mips64 in M3, plus FP in M4.)*
   literal pool gets word-aligned on the strict target so `ldc1` doesn't fault.
   All 30 FP golden progs run on mips64 — full FP parity across all five ISAs,
   validated under a strict (CI-matching qemu 8.2) emulator
+- ✅ **Globals aligned on every target** (2026-12). The targets that tolerate
+  misalignment had kept i386's 4-byte `.comm` alignment, as described in the
+  mips64 entry above.
+  - *What was misaligned:* every uninitialized 8-byte global on x86_64, arm64
+    and riscv64 (`.comm name,8,4`), and every double and long long on i386.
+  - *Why it mattered:* riscv hardware may trap to emulate a misaligned load.
+    LeakSanitizer looks for pointers only at aligned addresses, so in the IDE
+    it reported every heap block a global pointed to as leaked.
+  - *The fix:* a `.comm` now asks for the word size, and for 8 for a 64-bit
+    scalar or an array of them (`commalign`). A char still asks for 1.
+  - *What changed:* only `.comm` lines. That is 264 globals in the tree on
+    each 64-bit target, 4 on i386, and none on mips64.
+  - *Test:* the new `global_align` golden test, built by the old compiler,
+    fails on all four targets that changed.
+
+  **Still 4-aligned off mips:** struct fields, which `roundup` lays out in
+  4-byte steps. On x86_64 a pointer after a char member sits at offset 4.
+  That needs a layout change of its own, which changes struct sizes.
 - 💭 More targets (s390x/big-endian-host, WASM) only if anyone needs them
 
 ## M4 — Floating-point arithmetic ✅
