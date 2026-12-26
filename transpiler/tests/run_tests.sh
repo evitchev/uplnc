@@ -3073,7 +3073,8 @@ open(sys.argv[1],'w').write(''.join('line%02d\n'%i for i in range(60)))" \
     # Opened from the Project menu this time, with the error in a unit that
     # is not open: F9 lands in util.e at it. After Close project, F9 builds
     # the open file alone again, and main.e cannot link without util.e; with
-    # -g the linker names the line of the call, and F9 lands there.
+    # -g the linker names the line of the call, and F9 lands there. ld 2.36
+    # and later add the section offset: "main.e:4:(.text+0x1e): undefined".
     printf 'func twice(x:int)\n{\n  return x+;\n}\n' > "$TMPD/uplnc_prj/util.e"
     UPLNC_DRIVER="$DRIVER" python3 tests/ptyrun.py "$TMPD/uplnc_ed" 24x80 \
         "a:$TMPD/uplnc_prj/main.e" w:1b70 w:6f \
@@ -3087,11 +3088,15 @@ open(sys.argv[1],'w').write(''.join('line%02d\n'%i for i in range(60)))" \
         | python3 tests/screen.py 24x80 > "$TMPD/uplnc_ed_prj4.screen"
     if grep -q '^  return x+;$' "$TMPD/uplnc_ed_prj3.screen" \
             && grep -q '^ L3 C12  *util\.e:3: Error' "$TMPD/uplnc_ed_prj3.screen" \
-            && grep -q '^ L4 C1  *main\.e:4: undefined reference to .twice' \
+            && grep -Eq \
+                '^ L4 C1  *main\.e:4:(\([^)]*\):)? undefined reference to .twice' \
                 "$TMPD/uplnc_ed_prj4.screen"; then
         ok "editor jumps to an error in another unit; Close project ends it"
     else
         bad "editor project error jump / close"
+        # the status lines, since the linker's wording varies by version
+        sed -n 's/^ L[0-9]/    &/p' "$TMPD/uplnc_ed_prj3.screen" \
+            "$TMPD/uplnc_ed_prj4.screen"
     fi
     # A build that cannot start keeps the last program's name: a good build,
     # then the project emptied (F3 opens it, five Dels, F2) and F9 twice.
