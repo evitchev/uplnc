@@ -7,9 +7,11 @@
    runs, Alt-F5 shows the screen the program wrote, Alt-F7/Alt-F8 step
    through the build's errors, Ctrl-L repeats the last Find or Replace,
    Shift-Del / Ctrl-Ins / Shift-Ins / Ctrl-Del cut, copy, paste and clear,
-   Alt-Backspace undoes, Esc closes the message pane, F10 or Alt+a menu
-   letter opens the menus (Alt-F, Alt-E, Alt-S, Alt-R, Alt-C, Alt-P), and
-   Alt-X quits. Every command is also on a menu, because terminal emulators
+   Alt-Backspace undoes, Ctrl-F8 sets or clears a breakpoint, F7 and F8
+   trace into and step over, F4 goes to the cursor, Ctrl-F2 resets the
+   program, Esc closes the pane, F10 or Alt+a menu letter opens the menus
+   (Alt-F, Alt-E, Alt-S, Alt-R, Alt-C, Alt-P, Alt-D), and Alt-X quits.
+   Every command is also on a menu, because terminal emulators
    keep some of those keys for themselves (MATE Terminal opens its own menu
    bar on F10; many paste on Shift-Ins).
 
@@ -26,6 +28,16 @@
    screen -- the user screen, as Turbo's was DOS's -- and the IDE takes the
    terminal back when it ends, reporting how it ended on the status line.
 
+   Debugging (debug.he): F7, F8 and F4 -- and Ctrl-F9 once a breakpoint is
+   set -- build the program, start it under gdb and move it. The line it
+   stopped at is lit (the execution line), breakpoint lines are red, and
+   the Output pane shows what it writes on a terminal of its own. While it
+   runs, keys go to it, Ctrl-C breaking into it; Ctrl-F2 ends the session.
+   A breakpoint is a flag on its line in the buffer (buf.he), so it moves
+   with the text; those of files not open are kept by path (edstash).
+   With no breakpoint set, Ctrl-F9 runs the program as before, on the
+   IDE's own terminal, and without gdb the debugger keys say so.
+
    Layout: row 0 is the menu bar, row h-1 the status bar, the message pane
    (when open) sits just above the status bar, and the rows between are the
    text viewport. The viewport origin (edtop, edleft) follows the cursor:
@@ -33,11 +45,12 @@
    handler only has to move the cursor.
 
    Build: perl src/langdrv.pl -o ed ide/ed.e ide/menu.e ide/build.e ide/buf.e
-          ide/tui.e ide/tshim.c
+          ide/tui.e ide/debug.e ide/gdb.e ide/mi.e ide/tshim.c
    or, once built, open ide/ed.prj in it and press F9. */
 
 #include "tui.he"
 #include "buf.he"
+#include "debug.he"
 
 func tuiinit();
 func tuidone();
@@ -72,7 +85,13 @@ func malloc(n:int);
 func free(p:int);
 func exit(c:int);
 func realpath(n:*char,resolved:*char):*char;
+func tsh_pollv(fds:*int,n:int,ms:int);
 var extern stderr:*int;
+var extern bfgen:int;
+var extern dgstate:int;
+var extern dgnew:int;
+var extern dgfile:*char;
+var extern dgline:int;
 var extern bmtext:**char;
 var extern bmfile:**char;
 var extern bmline:*int;
@@ -85,7 +104,8 @@ var extern bdunit:**char;
 enum { CM_NONE, CM_OPEN, CM_SAVE, CM_SAVEAS, CM_EXIT, CM_CUT, CM_COPY,
   CM_PASTE, CM_CLEAR, CM_FIND, CM_AGAIN, CM_GOTO, CM_PREVERR, CM_NEXTERR,
   CM_BUILD, CM_MSGS, CM_UNDO, CM_REDO, CM_REPLACE, CM_PRJOPEN, CM_PRJCLOSE,
-  CM_RUN, CM_USER, CM_ARGS };
+  CM_RUN, CM_USER, CM_ARGS, CM_TRACE, CM_STEP, CM_TOCURSOR, CM_RESET,
+  CM_BREAK, CM_CLRBREAK, CM_OUTPUT };
 
 /* the undo run an editing key belongs to (see edkindof) */
 enum { EK_NONE, EK_TYPE, EK_BS, EK_DEL };
@@ -94,6 +114,8 @@ enum { EK_NONE, EK_TYPE, EK_BS, EK_DEL };
 #define ED_FIND 128        /* the search text, with its NUL */
 #define ED_ARGS 256        /* Run's program arguments, with their NUL */
 #define ED_PANE 8          /* message pane height, its title row included */
+#define PN_MSGS 0          /* the pane shows the build's messages */
+#define PN_OUT 1           /* ... or what the debugged program wrote */
 
 var b:sbuf;
 var edcy,edcx:int;         /* cursor: buffer line, column */
@@ -113,12 +135,19 @@ var edmbuf:[80]char;       /* a status message built at run time (edfmt) */
 var edargs:[ED_ARGS]char;  /* the arguments Run passes the program */
 var edpane,edptop:int;     /* message pane open, and its first shown row */
 var edkind:int;            /* the undo run the last key continued, or 0 */
+var edpanew:int;           /* what the pane shows: PN_MSGS or PN_OUT */
+var edbrk,edexec:int;      /* a breakpoint line's colours, the execution line's */
+var edgen0:int;            /* bfgen when the debugged program was built */
+var edbpf:**char;          /* breakpoints of files not open: the path (heap) */
+var edbpl:*int;            /* ... and the line, 1-based */
+var edbpn,edbpa:int;
 
 /* the message pane's height, 0 when it is closed or the screen too short */
 func edpaneh()
 {
   var h:int;
-  if((!edpane)||(!bmcount()))return 0;
+  if(!edpane)return 0;
+  if((edpanew==PN_MSGS)&&!bmcount())return 0;
   h=ED_PANE;
   if(h>(tuirows()-2)/2)h=(tuirows()-2)/2;
   if(h<2)return 0;
@@ -249,11 +278,27 @@ func edpanedraw(y:int,h:int)
   return 0;
 }
 
+/* the Output pane: a title rule, then the last lines the program wrote */
+func edoutdraw(y:int,h:int)
+{
+  var w,i,n,first:int;
+  w=tuicols();
+  tuifill(0,y,w,1,ACS_HLINE,edpanec+A_ACS);
+  tuitext(2,y," Output ",edpanec);
+  h=h-1;
+  tuifill(0,y+1,w,h,' ',edpanec);
+  n=dgcount();
+  first=n-h;
+  if(first<0)first=0;
+  for(i=0;(i<h)&&(first+i<n);i++)tuitext(1,y+1+i,dgcline(first+i),edpanec);
+  return 0;
+}
+
 /* the whole editor into the back grid, unflushed and without the caret: the
    menus and dialogs repaint it underneath themselves */
 func edpaint()
 {
-  var w,h,rows,i,j,x,li,len,sel,a,nl:int;
+  var w,h,rows,i,j,x,li,len,sel,a,a0,nl:int;
   var p:*char;
   w=tuicols();
   h=tuirows();
@@ -273,20 +318,26 @@ func edpaint()
   {
     li=edtop+i;
     if(li>=b.n)continue;
+    /* a breakpoint line is red, the execution line lit, across the screen */
+    a0=edtext;
+    if(b.ismk(li,BM_BREAK))a0=edbrk;
+    if(b.ismk(li,BM_EXEC)&&(dgstate==DG_STOPPED))a0=edexec;
+    if(a0!=edtext)tuifill(0,1+i,w,1,' ',a0);
     p=b.line(li);
     len=b.llen(li);
     x=0;
     for(j=edleft;j<=len;j++)
     {
       if(x>=w)break;
-      a=edtext;
+      a=a0;
       if(sel&&edinsel(li,j))a=edblock;
       if(j<len)tuiput(x,1+i,p[j],a);
       else if(a==edblock)tuiput(x,1+i,' ',a);   /* a selected newline */
       x++;
     }
   }
-  if(edpaneh())edpanedraw(1+rows,edpaneh());
+  if(edpaneh()&&(edpanew==PN_OUT))edoutdraw(1+rows,edpaneh());
+  else if(edpaneh())edpanedraw(1+rows,edpaneh());
   /* status bar: the position, then the message or the key hints */
   tuifill(0,h-1,w,1,' ',edstat);
   tuitext(1,h-1,"L",edstat);
@@ -294,6 +345,10 @@ func edpaint()
   tuitext(x,h-1," C",edstat);
   ednum(x+2,h-1,edcx+1,edstat);
   if(edmsg)tuitext(14,h-1,edmsg,edstat);
+  else if(dgstate==DG_RUNNING)tuitext(14,h-1,
+  "Running: keys go to the program  Ctrl-C Break  Ctrl-F2 Reset",edstat);
+  else if(dgstate!=DG_NONE)tuitext(14,h-1,
+  "F7 Trace  F8 Step  F4 To cursor  Ctrl-F9 Run  Ctrl-F2 Reset",edstat);
   else tuitext(14,h-1,
   "F2 Save  F3 Open  F9 Build  Ctrl-F9 Run  F10 Menu  Alt-X Quit",edstat);
   return 0;
@@ -301,11 +356,22 @@ func edpaint()
 
 func eddraw()
 {
-  var rows:int;
+  var rows,ph,n,first,x:int;
   rows=edrows();
   edpaint();
-  /* the caret, only when it is actually on screen */
-  if((edcy>=edtop)&&(edcy<edtop+rows))tuicurs(edcx-edleft,1+edcy-edtop);
+  ph=edpaneh();
+  /* the caret: where the program's input goes while it runs, else the
+     cursor's, only when it is actually on screen */
+  if((dgstate==DG_RUNNING)&&ph&&(edpanew==PN_OUT))
+  {
+    n=dgcount();
+    first=n-(ph-1);
+    if(first<0)first=0;
+    x=1+strlen2(dgcline(n-1));
+    if(x>=tuicols())x=tuicols()-1;
+    tuicurs(x,2+rows+n-1-first);
+  }
+  else if((edcy>=edtop)&&(edcy<edtop+rows))tuicurs(edcx-edleft,1+edcy-edtop);
   else tuicurs(0-1,0);
   tuiflush();
   return 0;
@@ -612,6 +678,7 @@ func edleave()
    that exists but cannot be read is an error and the buffer stays. */
 func edload(nm:*char)
 {
+  edstash();
   if(!b.load(nm))
   {
     if(bfexists(nm))
@@ -626,7 +693,145 @@ func edload(nm:*char)
   edname=eddup(nm);
   edowned=1;
   edcy=0;edcx=0;edtop=0;edleft=0;edsel=0;
+  edunstash();
+  if((dgstate==DG_STOPPED)&&dgfile&&edsame(dgfile,edname))
+  b.setmk(dgline-1,BM_EXEC,1);
   return 1;
+}
+
+/* the execution line is y (-1: none) */
+func edexecat(y:int)
+{
+  var i:int;
+  for(i=0;i<b.n;i++)b.setmk(i,BM_EXEC,i==y);
+  return 0;
+}
+
+/* a path as gdb and the breakpoint list name it (heap): resolved when the
+   file exists */
+func edabs(nm:*char):*char
+{
+  var p:*char;
+  p=realpath(nm,0);
+  if(p)return p;
+  return eddup(nm);
+}
+
+func edbpadd(f:*char,ln:int)
+{
+  if(edbpn>=edbpa)
+  {
+    edbpa=edbpa*2;
+    if(edbpa<16)edbpa=16;
+    edbpf=realloc(edbpf,edbpa*sizeof(*char));
+    edbpl=realloc(edbpl,edbpa*sizeof(int));
+    if((!edbpf)||(!edbpl))
+    {
+      fprintf(stderr,"ed: out of memory\n");
+      exit(2);
+    }
+  }
+  edbpf[edbpn]=eddup(f);
+  edbpl[edbpn]=ln;
+  edbpn++;
+  return 0;
+}
+
+/* the open file's breakpoints into the list, replacing what it had there,
+   before another file takes its place */
+func edstash()
+{
+  var f:*char;
+  var i,j,y:int;
+  f=edabs(edname);
+  j=0;
+  for(i=0;i<edbpn;i++)
+  {
+    if(edeq(edbpf[i],f))free(edbpf[i]);
+    else
+    {
+      edbpf[j]=edbpf[i];
+      edbpl[j]=edbpl[i];
+      j++;
+    }
+  }
+  edbpn=j;
+  for(y=0;y<b.n;y++)if(b.ismk(y,BM_BREAK))edbpadd(f,y+1);
+  free(f);
+  return 0;
+}
+
+/* the list's breakpoints for the file just opened onto its lines; the
+   buffer's flags are what counts for the open file from now on */
+func edunstash()
+{
+  var f:*char;
+  var i:int;
+  f=edabs(edname);
+  for(i=0;i<edbpn;i++)if(edeq(edbpf[i],f))b.setmk(edbpl[i]-1,BM_BREAK,1);
+  free(f);
+  return 0;
+}
+
+/* is any breakpoint set, in this file or another */
+func edanybp()
+{
+  var f:*char;
+  var i,y,r:int;
+  for(y=0;y<b.n;y++)if(b.ismk(y,BM_BREAK))return 1;
+  f=edabs(edname);
+  r=0;
+  for(i=0;i<edbpn;i++)if(!edeq(edbpf[i],f))r=1;
+  free(f);
+  return r;
+}
+
+/* Ctrl-F8: set or clear the breakpoint on the cursor's line -- in gdb too
+   while a session is up, which may refuse a line (it says why) */
+func edbreak()
+{
+  var f:*char;
+  var on:int;
+  on=!b.ismk(edcy,BM_BREAK);
+  b.setmk(edcy,BM_BREAK,on);
+  if(dgstate==DG_NONE)return 0;
+  f=edabs(edname);
+  if(!on)dgunbreak(f,edcy+1);
+  else if(dgbreak(f,edcy+1)<0)
+  {
+    b.setmk(edcy,BM_BREAK,0);
+    edmsg=dgreason();
+  }
+  free(f);
+  return 0;
+}
+
+func edclrbreak()
+{
+  var y,i:int;
+  for(y=0;y<b.n;y++)b.setmk(y,BM_BREAK,0);
+  for(i=0;i<edbpn;i++)free(edbpf[i]);
+  edbpn=0;
+  if(dgstate!=DG_NONE)dgclear();
+  return 0;
+}
+
+/* a new session: every breakpoint into gdb, the open file's first; a line
+   gdb refuses loses its flag, and the status line says why */
+func edsetbps()
+{
+  var f:*char;
+  var i,y:int;
+  f=edabs(edname);
+  for(y=0;y<b.n;y++)
+  if(b.ismk(y,BM_BREAK)&&(dgbreak(f,y+1)<0))
+  {
+    b.setmk(y,BM_BREAK,0);
+    edmsg=dgreason();
+  }
+  for(i=0;i<edbpn;i++)if(!edeq(edbpf[i],f))dgbreak(edbpf[i],edbpl[i]);
+  free(f);
+  return 0;
 }
 
 /* make p the project (0 for none); Project/Open project shows its name */
@@ -649,6 +854,7 @@ func edjump(i:int)
     return 0;
   }
   edpane=1;
+  edpanew=PN_MSGS;
   if(!edsame(bmfile[i],edname))
   {
     r=edleave();
@@ -679,12 +885,14 @@ func edrun()
   return 0;
 }
 
-/* F9: save, build, and land on the first error; Ctrl-F9 (run=1) then runs
-   the program a clean build made */
-func edbuild(run:int)
+/* Save and build, landing on the first error: 1 if the build made the
+   program, 0 if it did not, -1 if input ended on the way. A debug session
+   ends first: its program is about to be replaced. */
+func edmake()
 {
   var rc:int;
   edsel=0;
+  if(dgstate!=DG_NONE)dgend();
   if(b.dirty&&!b.save(edname))
   {
     edmsg="SAVE FAILED";
@@ -694,16 +902,147 @@ func edbuild(run:int)
   eddraw();
   rc=bdrun(edname);
   edpane=1;
+  edpanew=PN_MSGS;
   edptop=0;
   if(rc==0)
   {
     edmsg="Build OK";
-    if(run)edrun();
-    return 0;
+    return 1;
   }
   edmsg="Build failed";
-  if(bmnext(1)>=0)return edjump(bmsel);
+  if((bmnext(1)>=0)&&edjump(bmsel))return 0-1;
   return 0;
+}
+
+/* F9: build; Ctrl-F9 (run=1) then runs the program a clean build made */
+func edbuild(run:int)
+{
+  var r:int;
+  r=edmake();
+  if(r<0)return 1;
+  if(r&&run)edrun();
+  return 0;
+}
+
+/* F7, F8 and F4 -- and Ctrl-F9 with a session up or a breakpoint set:
+   move the program under the debugger (how: DG_*), starting a session
+   first if there is none -- build, start gdb, give it every breakpoint.
+   If the source changed since the build, ask first. With no gdb, Ctrl-F9
+   runs the program as it would have without breakpoints. Returns 1 when
+   the editor should exit. */
+func eddebug(how:int)
+{
+  var r,k:int;
+  var f:*char;
+  if(dgstate==DG_RUNNING)return 0;
+  if((dgstate!=DG_NONE)&&(bfgen!=edgen0))
+  {
+    edmsg="Source modified, rebuild?  Y Yes  N No  Esc Cancel";
+    k=edprompt("yn");
+    if(k<0)return edeof();
+    edmsg=0;
+    if(k==K_ESC)return 0;
+    if(k=='y')dgend();
+    else edgen0=bfgen;    /* go on as built; ask again after another edit */
+  }
+  if(dgstate==DG_NONE)
+  {
+    r=edmake();
+    if(r<0)return 1;
+    if(!r)return 0;
+    if(dgbegin(bmexe,edargs)<0)
+    {
+      if(how==DG_CONT)return edrun();
+      edmsg=dgreason();
+      return 0;
+    }
+    edgen0=bfgen;
+    edmsg=0;
+    edsetbps();
+    edpane=1;
+    edpanew=PN_OUT;
+  }
+  f=0;
+  if(how==DG_TO)f=edabs(edname);
+  if(dgrun(how,f,edcy+1)<0)edmsg=dgreason();
+  if(f)free(f);
+  return 0;
+}
+
+/* path p as the IDE's working directory sees it: relative when it is
+   inside it (gdb names files by their full paths), else as it is */
+func edrel(p:*char):*char
+{
+  var d:*char;
+  var i:int;
+  d=realpath(".",0);
+  if(!d)return p;
+  for(i=0;d[i]&&(d[i]==p[i]);i++);
+  if((i>1)&&!d[i]&&(p[i]=='/'))p=p+i+1;
+  free(d);
+  return p;
+}
+
+/* show where the debugged program stopped -- opening its file when that
+   is another one -- or how the session ended; 1 when input ended */
+func edstopped()
+{
+  var r:int;
+  dgnew=0;
+  edexecat(0-1);
+  edmsg=dgreason();
+  if(!edmsg[0])edmsg=0;
+  if((dgstate!=DG_STOPPED)||!dgfile)return 0;
+  if(!edsame(dgfile,edname))
+  {
+    r=edleave();
+    if(r<0)return edeof();
+    if(!r)return 0;
+    if(!edload(edrel(dgfile)))return 0;
+  }
+  edsel=0;
+  edcy=dgline-1;
+  edcx=0;
+  edexecat(edcy);
+  return 0;
+}
+
+/* a key while the debugged program runs: Ctrl-F2 resets it, Alt-X ends
+   the session and quits, and a key that is a byte goes to the program
+   (Backspace as DEL, as a terminal sends it) */
+func edtoprog(k:int)
+{
+  var [2]char:c;
+  if(k==K_CTRL+K_F2)return edcmd(CM_RESET);
+  if(edisquit(k))
+  {
+    dgend();
+    return edquitreq();
+  }
+  if(k==K_BS)k=127;
+  if((k<=0)||(k>=256))return 0;
+  c[0]=k;
+  dgtype(c,1);
+  return 0;
+}
+
+/* The next key. While a debug session is up, what gdb and the program
+   send is read meanwhile, and K_NONE returned when the screen should
+   change. */
+func edwait()
+{
+  var [3]int:fds;
+  var m:int;
+  while(1)
+  {
+    if(dgstate==DG_NONE)return tuikey(0-1);
+    if(dgpump()||dgnew||(dgstate==DG_NONE))return K_NONE;
+    fds[0]=0;
+    dgfds(&fds[1]);
+    m=tsh_pollv(fds,3,0-1);
+    if(m<0)return K_EOF;
+    if((m&1)||!m)return tuikey(0);
+  }
 }
 
 /* run one command; returns 1 when the editor should exit */
@@ -846,7 +1185,30 @@ func edcmd(c:int)
     edmsg="Project closed";
   }
   else if(c==CM_BUILD)return edbuild(0);
-  else if(c==CM_RUN)return edbuild(1);
+  else if(c==CM_RUN)
+  {
+    if((dgstate!=DG_NONE)||edanybp())return eddebug(DG_CONT);
+    return edbuild(1);
+  }
+  else if(c==CM_TRACE)return eddebug(DG_STEP);
+  else if(c==CM_STEP)return eddebug(DG_NEXT);
+  else if(c==CM_TOCURSOR)return eddebug(DG_TO);
+  else if(c==CM_RESET)
+  {
+    if(dgstate!=DG_NONE)
+    {
+      dgend();
+      edexecat(0-1);
+      edmsg="Program reset";
+    }
+  }
+  else if(c==CM_BREAK)edbreak();
+  else if(c==CM_CLRBREAK)edclrbreak();
+  else if(c==CM_OUTPUT)
+  {
+    edpane=1;
+    edpanew=PN_OUT;
+  }
   else if(c==CM_USER)
   {
     if(tuiuser()==K_EOF)return edeof();
@@ -858,7 +1220,15 @@ func edcmd(c:int)
   }
   else if(c==CM_NEXTERR)return edjump(bmnext(1));
   else if(c==CM_PREVERR)return edjump(bmnext(0-1));
-  else if(c==CM_MSGS)edpane=!edpane;
+  else if(c==CM_MSGS)
+  {
+    if(edpane&&(edpanew==PN_MSGS))edpane=0;
+    else
+    {
+      edpane=1;
+      edpanew=PN_MSGS;
+    }
+  }
   return 0;
 }
 
@@ -889,6 +1259,7 @@ func edkey(k:int)
     }
     return 0;
   }
+  if(dgstate==DG_RUNNING)return edtoprog(k);
   edmsg=0;
   kind=edkindof(k);
   if(!kind)edkind=EK_NONE;  /* any other key ends a run of typing */
@@ -905,6 +1276,11 @@ func edkey(k:int)
   if(k==K_F3)return edcmd(CM_OPEN);
   if(k==K_F9)return edcmd(CM_BUILD);
   if(k==K_CTRL+K_F9)return edcmd(CM_RUN);
+  if(k==K_F7)return edcmd(CM_TRACE);
+  if(k==K_F8)return edcmd(CM_STEP);
+  if(k==K_F4)return edcmd(CM_TOCURSOR);
+  if(k==K_CTRL+K_F2)return edcmd(CM_RESET);
+  if(k==K_CTRL+K_F8)return edcmd(CM_BREAK);
   if(k==K_ALT+K_F5)return edcmd(CM_USER);
   if(k==K_ALT+K_F8)return edcmd(CM_NEXTERR);
   if(k==K_ALT+K_F7)return edcmd(CM_PREVERR);
@@ -1021,6 +1397,11 @@ func edmenus()
   mnitem("~N~ext error","Alt-F8",CM_NEXTERR);
   mnbegin("~R~un");
   mnitem("~R~un","Ctrl-F9",CM_RUN);
+  mnitem("~P~rogram reset","Ctrl-F2",CM_RESET);
+  mnitem("~G~o to cursor","F4",CM_TOCURSOR);
+  mnitem("~T~race into","F7",CM_TRACE);
+  mnitem("~S~tep over","F8",CM_STEP);
+  mnitem(0,"",0);
   mnitem("~U~ser screen","Alt-F5",CM_USER);
   mnitem("~A~rguments...","",CM_ARGS);
   mnbegin("~C~ompile");
@@ -1029,6 +1410,11 @@ func edmenus()
   mnbegin("~P~roject");
   mnitem("~O~pen project...","",CM_PRJOPEN);
   mnitem("~C~lose project","",CM_PRJCLOSE);
+  mnbegin("~D~ebug");
+  mnitem("~T~oggle breakpoint","Ctrl-F8",CM_BREAK);
+  mnitem("~C~lear all breakpoints","",CM_CLRBREAK);
+  mnitem(0,"",0);
+  mnitem("~O~utput","",CM_OUTPUT);
   return 0;
 }
 
@@ -1060,6 +1446,8 @@ func main(argc:int,argv:**char)
   edblock=C_BLUE+C_WHITE*16;
   edpanec=C_BLACK+C_CYAN*16;
   edpanesel=C_BWHITE+C_GREEN*16;
+  edbrk=C_BWHITE+C_RED*16;
+  edexec=C_BWHITE+C_CYAN*16;
   b.init();
   /* A missing path starts a new document. Any path that exists but cannot be
      read is an error, never an empty document that could later overwrite it. */
@@ -1072,23 +1460,28 @@ func main(argc:int,argv:**char)
   edcy=0;edcx=0;edtop=0;edleft=0;edmsg=0;edquit=0;edrc=0;
   edsel=0;edclip=0;edfind[0]=0;edpane=0;edptop=0;edkind=EK_NONE;
   edrepl[0]=0;edlastrep=0;edargs[0]=0;
+  edpanew=PN_MSGS;edgen0=0;edbpf=0;edbpl=0;edbpn=0;edbpa=0;
   bmsel=0-1;
   if(tuiinit())return 2;
   edshow();
   eddraw();
   while(1)
   {
-    k=tuikey(0-1);
-    if(k==K_NONE)continue;
-    if(edkey(k))break;
+    k=edwait();
+    if((k!=K_NONE)&&edkey(k))break;
+    if(dgnew&&edstopped())break;
     edshow();
     eddraw();
   }
+  dgend();
   tuidone();
   if(edrc)fprintf(stderr,"ed: cannot save changes to %s\n",edname);
   b.done();
   if(edclip)free(edclip);
   if(edowned)free(edname);
   edproject(0);
+  for(k=0;k<edbpn;k++)free(edbpf[k]);
+  if(edbpf)free(edbpf);
+  if(edbpl)free(edbpl);
   return edrc;
 }

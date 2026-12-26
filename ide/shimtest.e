@@ -11,8 +11,9 @@
    to one that has gone failing instead of raising SIGPIPE here, waiting
    without hanging, a kill, SIGPIPE's default back in every kind of child,
    and an unrunnable program; and the debugged program's terminal
-   (tsh_openpty) both ways; and the clock (tsh_clock) across a poll's
-   timeout. Exit 42.
+   (tsh_openpty) both ways; the clock (tsh_clock) across a poll's
+   timeout; and waiting on several descriptors at once (tsh_pollv), as the
+   debugger's event loop does. Exit 42.
 
    Build: perl src/langdrv.pl -march=ARCH -o shimtest ide/shimtest.e ide/tshim.c */
 
@@ -30,6 +31,7 @@ func tsh_kill(pid:int,sig:int);
 func tsh_openpty(name:*char,cap:int,slave:*int);
 func signal(sig:int,handler:int);
 func tsh_clock();
+func tsh_pollv(fds:*int,n:int,ms:int);
 
 #define SIGPIPE 13       /* on every Linux target, MIPS included */
 #define SIG_DFL 0
@@ -51,6 +53,8 @@ func rdall(fd:int,buf:*char,cap:int)
 func main()
 {
   var [2]int:fds;
+  var [2]int:qd;
+  var [3]int:pv;
   var [16]char:buf;
   var [4]*char:av;
   var [64]char:out;
@@ -191,6 +195,25 @@ func main()
   n=tsh_clock()-t0;
   if((n<190)||(n>5000))return 59;
   if(tsh_clock()-t0<n)return 60;       /* it never runs backwards */
+  /* several descriptors (tsh_pollv): a bit for each that needs attention,
+     a negative one skipped, the timeout, and a hangup */
+  if(tsh_pipe(qd))return 61;
+  pv[0]=fds[0];
+  pv[1]=0-1;
+  pv[2]=qd[0];
+  t0=tsh_clock();
+  if(tsh_pollv(pv,3,100)!=0)return 62;  /* nothing yet: the timeout */
+  if(tsh_clock()-t0<90)return 63;
+  if(tsh_write(qd[1],"z",1)!=1)return 64;
+  if(tsh_pollv(pv,3,5000)!=4)return 65; /* the third alone: bit 2 */
+  if(tsh_write(fds[1],"w",1)!=1)return 66;
+  if(tsh_pollv(pv,3,5000)!=5)return 67; /* and the first: bits 0 and 2 */
+  if(tsh_read(qd[0],buf,16)!=1)return 68;
+  tsh_close(qd[1]);
+  if(tsh_pollv(pv,3,5000)!=5)return 69; /* a hangup needs attention too */
+  if(tsh_read(qd[0],buf,16)!=0)return 70;   /* ... and reads as the end */
+  if(tsh_pollv(pv,9,0)!=0-1)return 71;  /* at most 8 */
+  tsh_close(qd[0]);
   tsh_close(fds[0]);
   tsh_close(fds[1]);
   return 42;

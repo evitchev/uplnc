@@ -125,6 +125,33 @@ intptr_t tsh_poll(intptr_t fd, intptr_t ms)
     return 0;
 }
 
+/* wait up to ms (-1: no limit) for any of the n descriptors in fds (at most
+ * 8; a negative one is skipped) to need attention -- readable, at EOF or
+ * hung up, or in error, which the caller's read then reports: a mask with
+ * bit i set for fds[i], 0 on timeout or a resize interruption (the caller
+ * checks tsh_tookwinch), -1 on error */
+intptr_t tsh_pollv(const intptr_t *fds, intptr_t n, intptr_t ms)
+{
+    struct pollfd p[8];
+    intptr_t i, mask;
+    int r;
+    if (n < 0 || n > 8) return -1;
+    for (i = 0; i < n; i++) {
+        p[i].fd = (int)fds[i];
+        p[i].events = POLLIN;
+        p[i].revents = 0;
+    }
+    do {
+        r = poll(p, (nfds_t)n, (int)ms);
+    } while (r < 0 && errno == EINTR && !tsh_winch);
+    if (r < 0) return tsh_winch ? 0 : -1;
+    mask = 0;
+    for (i = 0; i < n; i++)
+        if (p[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+            mask |= (intptr_t)1 << i;
+    return mask;
+}
+
 /* read up to n bytes; the byte count, 0 at EOF, -1 on error */
 intptr_t tsh_read(intptr_t fd, char *buf, intptr_t n)
 {

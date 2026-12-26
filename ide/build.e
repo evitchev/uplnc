@@ -1,8 +1,10 @@
 /* build.e: the IDE's F9 build and its messages (IDE.md phase 1). bdrun runs
-   the driver -- perl langdrv.pl -march=<host> -o <exe> <units> -- through
+   the driver -- perl langdrv.pl -march=<host> -g -o <exe> <units> -- through
    the shim's tsh_run, which keeps the child off the raw-mode terminal and
    captures its stdout and stderr together. The editor saves first; bdrun
-   never touches the buffer.
+   never touches the buffer. Every build carries debug information (-g),
+   as Turbo's did by default, so the debugger can start on any program
+   the last build made.
 
    The units are the open file alone, or a project's. A project file (Turbo
    C's .PRJ, as plain text) names one unit per line -- .e sources, and .c,
@@ -414,15 +416,16 @@ func bdrun(file:*char)
   if(bmexe)free(bmexe);
   bmexe=exe;
   bdcat(march,bdcat(march,0,"-march="),bdmarch());
-  av=malloc((bdnu+6)*sizeof(*char));
+  av=malloc((bdnu+7)*sizeof(*char));
   if(!av)bmoom();
   av[0]="perl";
   av[1]=drv;
   av[2]=march;
-  av[3]="-o";
-  av[4]=bmexe;
-  for(i=0;i<bdnu;i++)av[5+i]=bdunit[i];
-  av[5+bdnu]=0;
+  av[3]="-g";
+  av[4]="-o";
+  av[5]=bmexe;
+  for(i=0;i<bdnu;i++)av[6+i]=bdunit[i];
+  av[6+bdnu]=0;
   n=0;
   rc=tsh_run(av,bmbuf,BM_CAP,&n);
   free(av);

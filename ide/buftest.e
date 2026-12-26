@@ -1,8 +1,10 @@
 /* buftest.e: the text buffer's cross-target proof. Exercises every editing
    primitive plus a save/load round trip through a real file, and checks the
    resulting text byte for byte; then undo and redo of every primitive, by
-   group, with the cursors they report and the saved state they track. Pure
-   logic and file I/O -- no terminal -- so it runs on every backend.
+   group, with the cursors they report and the saved state they track; then
+   the line marks (a breakpoint, the execution line) riding with the text
+   through every primitive, undo and redo, and the change count. Pure logic
+   and file I/O -- no terminal -- so it runs on every backend.
 
    Usage: buftest <scratch-file>   (exit 42 on success, else the failing step)
    Build: perl src/langdrv.pl -march=ARCH -o buftest ide/buftest.e ide/buf.e */
@@ -10,6 +12,7 @@
 #include "buf.he"
 
 var b:sbuf;
+var extern bfgen:int;
 
 func streq0(a:*char,c:*char)
 {
@@ -93,6 +96,7 @@ func main(argc:int,argv:**char)
 {
   var path:*char;
   var i:int;      /* plain braces are not a name scope in v0, so one `i` */
+  var g:int;
   if(argc<2)return 1;
   path=argv[1];
   /* run_tests uses this mode under RLIMIT_FSIZE: the attempted save must never
@@ -277,6 +281,51 @@ func main(argc:int,argv:**char)
   b.insline(3);
   if(!step(0,"hello\nwo\nr#",0,0))return 75;
   if(!step(1,"hello\nwo\nr#\n",3,0))return 76;
+
+  /* marks ride with the text: a breakpoint and the execution line stay on
+     their statements through every primitive and through undo and redo; a
+     mark is not an edit, and a load starts with none */
+  b.done();
+  b.init();
+  typein(0,0,"aaa");
+  b.split(0,3);
+  typein(1,0,"bbb");
+  b.split(1,3);
+  typein(2,0,"ccc");
+  b.setmk(1,BM_BREAK,1);
+  if(!b.ismk(1,BM_BREAK)||b.ismk(0,BM_BREAK)||b.ismk(1,BM_EXEC))return 77;
+  g=bfgen;
+  b.setmk(2,BM_EXEC,1);
+  if((bfgen!=g)||!b.ismk(2,BM_EXEC)||!b.ismk(2,BM_BREAK+BM_EXEC))return 78;
+  b.insline(0);              /* both move down a line; counted as an edit */
+  if(!b.ismk(2,BM_BREAK)||!b.ismk(3,BM_EXEC)||b.ismk(0,BM_BREAK+BM_EXEC)
+  ||(bfgen==g))return 79;
+  b.split(2,0);              /* Enter before "bbb": the mark goes down with it */
+  if(b.ismk(2,BM_BREAK)||!b.ismk(3,BM_BREAK))return 80;
+  b.split(3,1);              /* Enter inside "bbb": it stays on "b" */
+  if(!b.ismk(3,BM_BREAK)||b.ismk(4,BM_BREAK))return 81;
+  if(!b.ismk(5,BM_EXEC)||!textis("\naaa\n\nb\nbb\nccc"))return 82;
+  b.join(2);                 /* the empty line takes "b", and its mark */
+  if(!b.ismk(2,BM_BREAK)||!textis("\naaa\nb\nbb\nccc"))return 83;
+  b.delline(2);              /* a deleted line takes its mark away */
+  if(b.ismk(2,BM_BREAK)||b.ismk(1,BM_BREAK)||!b.ismk(3,BM_EXEC))return 84;
+  b.mark(0,0);
+  b.insline(0);
+  if(!b.ismk(4,BM_EXEC))return 85;
+  if(!b.undo()||!b.ismk(3,BM_EXEC)||b.ismk(4,BM_EXEC))return 86;
+  if(!b.redo()||!b.ismk(4,BM_EXEC)||b.ismk(3,BM_EXEC))return 87;
+  b.setmk(4,BM_EXEC,0);
+  if(b.ismk(4,BM_EXEC)||b.ismk(0,0-1))return 88;
+  b.done();
+  b.init();
+  typein(0,0,"x");
+  b.setmk(0,BM_BREAK,1);
+  b.delline(0);              /* the only line is emptied, its mark gone */
+  if(b.ismk(0,BM_BREAK)||!textis(""))return 89;
+  b.setmk(0,BM_BREAK,1);
+  g=bfgen;
+  if(!b.load(path))return 90;
+  if((bfgen!=g)||b.ismk(0,BM_BREAK)||!textis("hello\nwor!"))return 91;
 
   b.done();
   return 42;
