@@ -3783,7 +3783,13 @@ func cttype(node:*enode)
     else if(node->leaf.vid==L_CUR)
     return node->leaf.val;
     else if(node->leaf.vid==L_ID)
-    return node->leaf.idx->type;
+    {
+      /* a bare function name is its address, an int, as rvalue() loads it --
+         not its return type, which would route a double function's address
+         down the FP path (a call's type is OP_FUNC's, below) */
+      if(node->leaf.idx->sort==S_FUNC)return T_INT;
+      return node->leaf.idx->type;
+    }
     else if(node->leaf.vid==L_STR)
     return T_CHARP;
   }
@@ -5423,7 +5429,10 @@ func rvalue(lval:*elval)
   else if(lval->sort==L_WNUM)/*wide 64-bit literal (text)*/
   loadwnum(lval);
   else if(lval->sort==L_ID&&lval->idx&&(lval->idx->sort==S_FUNC))
-  zlda(lval->idx->name,0);   /* a bare function name decays to its address */
+  {
+    zlda(lval->idx->name,0);   /* a bare function name decays to its address, */
+    lval->typ=T_INT;           /* an int whatever the function returns */
+  }
   else if(lval->sort==L_ID&&lval->idx)/*variable...*/
   getmem(lval);
   else if(lval->sort==L_POI)

@@ -612,7 +612,8 @@ Prefix increment/decrement evaluates to the new value; postfix evaluates to the
 old value.
 
 Array and structure lvalues decay to addresses when an ordinary scalar value is
-required. A bare function name and `&function` both produce its code address.
+required. A bare function name and `&function` both produce its code address;
+as a value, the bare name is an `int`, whatever the function returns.
 Because there is no function type, function addresses are stored in an `int` or
 other word-sized scalar and called with postfix `()`.
 
