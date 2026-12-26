@@ -50,6 +50,22 @@ gatebenches() { # $1 = target whose toolchain/runner was proven above
     fi
 }
 
+# Functions and initialized data ask for 16 bytes. On arm64 and riscv
+# ".align n" means 2^n, so ".align 16" once padded each function to 64 KiB.
+# $3 is the initarr.e assembly the golden-program loop left behind.
+gatealign() { # $1 = target, $2 = its gcc command, $3 = initarr.e assembly
+    local obj="$TMPD/uplnc_$1_align.o" al=""
+    if $2 -c "$3" -o "$obj" 2>/dev/null; then
+        al=$(readelf -SW "$obj" | awk '{for(i=1;i<NF;i++)
+            if($i==".text"||$i==".data")printf "%s=%s ",$i,$NF}')
+    fi
+    if [ "$al" = ".text=16 .data=16 " ]; then
+        ok "$1 aligns functions and data to 16 bytes"
+    else
+        bad "$1 section alignment (${al:-no object})"
+    fi
+}
+
 echo "[1] transpile every UPLNC source without error"
 for f in tlangc.he codegen.he lpp1.e codegen.e langc.e autodyn.e grph.e; do
     if python3 uplnc2c.py "$SRC/$f" -I "$SRC/tlangc.he" -I "$SRC/codegen.he" \
@@ -1270,6 +1286,7 @@ else
         bad "arm64 calc build"
     fi
     gatebenches arm64
+    gatealign arm64 "$A64" "$TMPD/uplnc_arm64_initarr.s"
 fi
 
 echo "[9] riscv64 backend: programs compile (-march=riscv64), assemble + run"
@@ -1336,6 +1353,7 @@ else
         bad "riscv64 calc build"
     fi
     gatebenches riscv64
+    gatealign riscv64 "$RV" "$TMPD/uplnc_riscv_initarr.s"
 fi
 
 echo "[10] mips64 backend: programs compile (-march=mips64), assemble + run"
