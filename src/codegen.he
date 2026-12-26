@@ -266,7 +266,7 @@ struct starget{
                            they are caller-saved (arm64/riscv/mips).              */
   /* assembler directives (ELF/GAS) */
   *char dir_text;       /* code section,   e.g. ".text"         */
-  *char dir_align;      /* function align, e.g. ".align 16"     */
+  *char dir_align;      /* function align, e.g. ".balign 16"    */
   *char dir_globl;      /* global symbol,  e.g. ".globl "       */
   *char dir_type;       /* symbol type,    e.g. ".type"         */
   *char dir_func;       /* function tag,   e.g. ",@function"    */

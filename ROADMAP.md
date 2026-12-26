@@ -172,6 +172,16 @@ carried four more backends — arm64/riscv64/mips64 in M3, plus FP in M4.)*
   **Still 4-aligned off mips:** struct fields, which `roundup` lays out in
   4-byte steps. On x86_64 a pointer after a char member sits at offset 4.
   That needs a layout change of its own, which changes struct sizes.
+- ✅ **Functions 16-byte aligned on arm64 and riscv64, not 64 KiB** (2026-12).
+  The shared ELF setup aligned every function, and every initialized global,
+  with `.align 16`. x86's GAS counts that in bytes, but on arm64 and riscv
+  (as on ppc) `.align n` means 2^n. Each function was therefore padded to a
+  64 KiB boundary. `target.dir_align` is now `.balign 16`, which counts bytes
+  on every GAS target; mips64 keeps its own `.align 3`.
+  - *Size:* the compiler's own binary shrinks from 36.2 MB to 0.93 MB on
+    arm64, and from 36.1 MB to 0.75 MB on riscv64.
+  - *x86:* the i386 and x86_64 objects of every tracked unit are
+    byte-identical.
 - 💭 More targets (s390x/big-endian-host, WASM) only if anyone needs them
 
 ## M4 — Floating-point arithmetic ✅

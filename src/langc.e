@@ -3490,7 +3490,10 @@ func inittarget_elf()
   target.label_prefix=".L";
   target.sym_prefix="";
   target.dir_text=".text";
-  target.dir_align=".align 16";
+  /* 16 bytes for functions and initialized data. .balign counts bytes on every
+     GAS target; .align counts bytes on x86 but is a power of 2 on arm64,
+     riscv and ppc, where ".align 16" padded each function to 64 KiB. */
+  target.dir_align=".balign 16";
   target.dir_globl=".globl ";
   target.dir_type=".type";
   target.dir_func=",@function";

@@ -27,7 +27,7 @@ Pure target *data*; varying it needs no logic changes. Wired incrementally:
 |------|-----------|-------|:------:|
 | local label prefix | `.L` | `printlab` | ✅ `target.label_prefix` |
 | symbol prefix | `""` (ELF; no `_`) | `outname` | ✅ `target.sym_prefix` |
-| function-header directives | `.text` / `.align 16` / `.globl` / `.type …,@function` | `header` | ✅ `target.dir_*` |
+| function-header directives | `.text` / `.balign 16` / `.globl` / `.type …,@function` | `header` | ✅ `target.dir_*` |
 | read-only data section | `.section` `.rodata` | `dumplits` | ✅ `target.dir_section`/`dir_rodata` |
 | target word size | `4` | type-size init, `gettsize`, arg-slot sizing, ptr sizing | ✅ `target.wordsize` |
 | globals / bss emission | (`.comm`/`.long`/…) | `dumpglbs` | ⏳ audit |
