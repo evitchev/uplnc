@@ -326,6 +326,11 @@ func main(argc:int,argv:**char)
   g=bfgen;
   if(!b.load(path))return 90;
   if((bfgen!=g)||b.ismk(0,BM_BREAK)||!textis("hello\nwor!"))return 91;
+  /* one change each, though split inserts a line and join deletes one */
+  b.split(0,2);
+  if((bfgen!=g+1)||!textis("he\nllo\nwor!"))return 92;
+  b.join(0);
+  if((bfgen!=g+2)||!textis("hello\nwor!"))return 93;
 
   b.done();
   return 42;
