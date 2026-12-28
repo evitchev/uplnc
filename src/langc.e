@@ -25,12 +25,15 @@ var archsel:int;   /* target arch selected by -march (default ARCH_I386=0) */
    <text>` so the assembler computes the IEEE-754 bits. Wide (64-bit) integer
    literals share the pool (fpoolkind=1) and are emitted as `.quad <text>` --
    the assembler computes the 64-bit value, so the compiler never needs an int
-   wider than its own host word (it may itself be running on i386). */
-var fpoolbuf:[4000]char;
-var fpooloff:[200]int;
-var fpoolkind:[200]int;
-var fpoolptr:int;
-var fpoolbp:int;
+   wider than its own host word (it may itself be running on i386). The pool
+   grows as needed (addfloat), so a unit may hold any number of literals. */
+var fpoolbuf:*char;     /* the literals' text, each NUL-terminated */
+var fpooloff:*int;      /* entry i's text starts at fpoolbuf+fpooloff[i] */
+var fpoolkind:*int;     /* entry i: 1 for a wide integer, 0 for a float */
+var fpoolcap:int;       /* bytes allocated at fpoolbuf */
+var fpoolent:int;       /* entries allocated at fpooloff and fpoolkind */
+var fpoolptr:int;       /* entries in use */
+var fpoolbp:int;        /* bytes in use */
 var errcnt:int;
 var wcnt:int;   /* warnings: reported, but never fail the compile */
 var ncmp:int;
@@ -196,14 +199,6 @@ func ssymtabfree(p:*ssymtab)
   }
   p->lst=0;
   p->front=&p->lst;
-}
-func ssymtabfindsym(symtab:*ssymtab,sname:*char)
-{
-  var *ssymlist:p;
-  for(p=symtab->lst;p;p=p->next)
-  if(strid(sname,p->sym.name))
-  return p;
-  return 0;
 }
 var typtab:*styp;
 var numtyp:int;
@@ -510,6 +505,9 @@ func main(argc:int,argv:**char)
   freesyms();
   if(gainit)free(gainit);
   if(litq)free(litq);
+  if(fpoolbuf)free(fpoolbuf);
+  if(fpooloff)free(fpooloff);
+  if(fpoolkind)free(fpoolkind);
   if(itreelst)free(itreelst);
   if(undecl)free(undecl);
   /*fprintf(stderr,"(%d)(%d)%s%s",pp,pp2,pp,pp2);*/
@@ -798,15 +796,9 @@ func dostruct()
       {
         var int:alpha;
         comment();outstr("ttop=");outdec(ttop);nl();
-        alpha=afield(t,lsptr->sym.name,offs);
-        fieldtab[ttop].next=gggg();
-        comment();outstr("fieldtab[ttop].next=");
-        outdec(fieldtab[ttop].next);nl();
+        alpha=afield(t,lsptr->sym.name,offs);   /* it may move fieldtab */
         fieldtab[ttop].next=alpha;
-        /*fieldtab[ttop].next=afield(t,lsptr->sym.name,offs);*/
-        comment();outstr("fieldtab[ttop].next=");
-        outdec(fieldtab[ttop].next);
-        ttop=fieldtab[ttop].next;
+        ttop=alpha;
       }
       comment();outstr("ttop=");outdec(ttop);nl();
       prstrct(res);
@@ -1016,7 +1008,6 @@ func afield(t:int,fname:*char,offs:int)
   comment();outstr("++,strptr=");outdec(strptr);nl();
   return strptr++;
 }
-func gggg(){return 209;}
 func endst()
 {
   blanks();
@@ -2269,10 +2260,6 @@ func chkundecl()
     undecl[i].line,undecl[i].wfile);
   }
 }
-func _zret()
-{
-  ol("ret");
-}
 func statemen()
 {
   var int:fnbody;
@@ -2521,21 +2508,6 @@ func modstk(newsp:int)
   if(!k)return newsp;
   cmodstk(k);
   return newsp;
-  if(k>0){
-    ot("addl $");
-    outdec(k);
-    outasm(", %esp");
-    nl();
-    return newsp;
-  }
-  else
-  {
-    ot("subl $");
-    outdec(-k);
-    outasm(", %esp");
-    nl();
-    return newsp;
-  }
 }
 /* `[]` local init: hold one element's parsed tree until the count (and so the
    frame slot) is known. A declaration cannot nest inside an initializer, so a
@@ -3178,306 +3150,6 @@ func readwhil()
 func delwhile()
 {
   if(wqptr>0)wqptr--;
-}
-func _zpush()
-{
-  ol("pushl %eax");
-  Zsp=Zsp-4;
-}
-func _mult()
-{
-  ol("imull %edx");
-}
-func _zpop()
-{
-  ol("popl %edx");
-  Zsp=Zsp+4;
-}
-func _zmod()
-{
-  div();
-  ol("movl %edx, %eax");
-}
-func _div()
-{
-  ol("xchgl %eax, %edx");
-  ol("movl %edx, %ecx");
-  ol("cltd");
-  ol("idivl %ecx");
-}
-func _increg(k:int)
-{
-  if(!k)return ;
-  if(k<3)while(k--)ol("incl %eax");
-  else
-  {
-    ot("addl $");
-    outdec(k);
-    outstr(", %eax");
-    nl();
-  }
-}
-func _decreg(k:int)
-{
-  if(!k)return ;
-  if(k<3)while(k--)ol("decl %eax");
-  else
-  {
-    ot("subl $");
-    outdec(k);
-    outstr(", %eax");
-    nl();
-  }
-}
-func _mulreg(k:int,s:*char)
-{
-  var int:l;
-  if(k==1)return ;
-  else
-  if(k==0){
-    ot("xorl ");
-    outstr(s);
-    outstr(", ");
-    outstr(s);
-    nl();
-  }
-  else
-  {
-    l=1;
-    while(l<15)if(k==(1<<l)){
-      ot("sall $");
-      outdec(l);
-      outstr(", ");
-      outstr(s);
-      nl();
-      return ;
-    }
-    else
-    l++;
-  }
-  ot("imull $");
-  outdec(k);
-  outstr(", ");
-  outstr(s);
-  nl();
-}
-func _divconst(k:int)
-{
-  var int:l;
-  if(k==1)return ;
-  if(!k){
-    error("division by zero");
-    return ;
-  }
-  l=1;
-  while(l<15)if(k==(1<<l)){
-    ot("sarl $");
-    outdec(l);
-    outstr(", %eax");
-    nl();
-    return ;
-  }
-  else
-  l++;
-  ol("cltd");
-  ot("divl $");
-  outdec(k);
-  nl();
-}
-func _zadd()
-{
-  ol("addl %edx, %eax");
-}
-func _zsub()
-{
-  ol("subl %eax, %edx");
-  ol("movl %edx, %eax");
-}
-func _neg()
-{
-  ol("negl %eax");
-}
-func _zeq()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("sete");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zne()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setne");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zge()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setge");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _uge()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setae");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _ule()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setbe");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zle()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setle");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _ult()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setb");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zlt()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setl");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _ugt()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("seta");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zgt()
-{
-  ot("cmpl");
-  ot("%eax, %edx");
-  nl();
-  ot("setg");
-  ot("%al");
-  nl();
-  ot("movzbl");
-  ot("%al, %eax");
-  nl();
-}
-func _zor()
-{
-  ol("orl %edx, %eax");
-}
-func _zxor()
-{
-  ol("xorl %edx, %eax");
-}
-func _zand()
-{
-  ol("andl %edx, %eax");
-}
-func _asr()
-{
-  ol("movl %eax, %ecx");
-  ol("movl %edx, %eax");
-  ol("sarl %cl, %eax");
-}
-func _asl()
-{
-  ol("movl %eax, %ecx");
-  ol("movl %edx, %eax");
-  ol("sall %cl, %eax");
-}
-func _lnot()
-{
-  ol("testl %eax,%eax");
-  ol("sete %al");
-  ol("movzbl %al, %eax");
-}
-func _bnot()
-{
-  ol("notl %eax");
-}
-func _testjump(label:int)
-{
-  ol("testl %eax, %eax");
-  ot("je");
-  tab();
-  printlab(label);
-  nl();
-}
-func _testnejump(label:int)
-{
-  ol("testl %eax, %eax");
-  ot("jne");
-  tab();
-  printlab(label);
-  nl();
-}
-func _jump(label:int)
-{
-  ot("jmp ");
-  printlab(label);
-  nl();
-}
-func _zcall(sname:*char)
-{
-  ot("call ");
-  outname(sname);
-  nl();
 }
 func inittarget()
 {
@@ -4889,52 +4561,7 @@ func ct_ADDRDIR(node:*enode,lval:*elval)
 }
 func ct_ADDR(node:*enode,lval:*elval)
 {
-  var int:k;
   return ct_ADDRDIR(node->r,lval);
-  k=treetocode(node->r,lval);
-  if(lval->sort==L_ID&&lval->idx)
-  {
-    if(lval->idx->sort==S_VARG)
-    {
-      /*ot("movl $");
-      outname(lval->idx->name);
-      if(lval->offset)
-      {outasm("+");outdec(lval->offset);}
-      outasm(", %eax");
-      nl();*/
-      zlda(lval->idx->name,lval->offset);
-    }
-    else if(lval->idx->sort==S_VARL)
-    {
-      /*ot("leal ");
-      outdec(lval->idx->offset+lval->offset);
-      outasm("(%ebp), %eax");
-      nl();*/
-      zlea(lval->idx->offset+lval->offset,lval->idx->promid);
-    }
-    else if(lval->idx->sort==S_FUNC)
-    {
-      zlda(lval->idx->name,0);   /* &f: the function's address, like a global's */
-    }
-    else error("error taking address");
-  }
-  else if(lval->sort==L_NUM)
-  error("how to take the address of a number?");
-  else if(lval->sort==L_STR)
-  {
-    loadlita(lval);
-  }
-  else if(lval->sort==L_POI)
-  {
-    if(lval->offset)
-    {
-      increg(lval->offset);
-      lval->offset=0;
-    }
-  }
-  else error("error after &");
-  lval->typ=getptrty(lval->typ);
-  return 0;
 }
 func ct_LNOT(node:*enode,lval:*elval)
 {
@@ -5758,27 +5385,6 @@ func bexptree()
   node=hcomma();
   return node;
 }
-func hcomma1()
-{
-  var *enode:node,newnode;
-  node=hier1();
-  blanks();
-  if(ch()!=',')
-  return node;
-  while(1)
-  {
-    if(match(","))
-    {
-      newnode=getenode();
-      newnode->l=node;
-      newnode->r=hier1();
-      newnode->third=0;
-      newnode->op=OP_COMMA;
-      node=newnode;
-    }
-    else return node;
-  }
-}
 func hcomma()
 {
   var *enode:node,newnode;
@@ -5900,24 +5506,6 @@ func hlor()
   }
   return node;
 }
-func h1lor()
-{
-  var *enode:node,newnode;
-  node=hland();
-  blanks();
-  if(!streq(line+lptr,"||"))
-  return node;
-  while(match("||"))
-  {
-    newnode=getenode();
-    newnode->l=node;
-    newnode->r=hland();
-    newnode->third=0;
-    newnode->op=OP_LOR;
-    node=newnode;
-  }
-  return node;
-}
 func hland()
 {
   var *enode:node,newnode;
@@ -5928,24 +5516,6 @@ func hland()
     newnode=getenode();
     newnode->l=node;
     newnode->r=hland();
-    newnode->third=0;
-    newnode->op=OP_LAND;
-    node=newnode;
-  }
-  return node;
-}
-func h1land()
-{
-  var *enode:node,newnode;
-  node=hbor();
-  blanks();
-  if(!streq(line+lptr,"&&"))
-  return node;
-  while(match("&&"))
-  {
-    newnode=getenode();
-    newnode->l=node;
-    newnode->r=hbor();
     newnode->third=0;
     newnode->op=OP_LAND;
     node=newnode;
@@ -6639,11 +6209,24 @@ func qstr(val:*int)
 func addfloat(s:*char)  /* store a float-literal's text, return its pool index */
 {
   var int:i,l;
-  if(fpoolptr>=200){error("too many float literals");return 0;}
+  /* the entries and the text each double as required, like the string pool */
+  if(fpoolptr>=fpoolent)
+  {
+    if(fpoolent)fpoolent=fpoolent*2;
+    else fpoolent=64;
+    chkmem(fpooloff=realloc(fpooloff,fpoolent*sizeof(int)));
+    chkmem(fpoolkind=realloc(fpoolkind,fpoolent*sizeof(int)));
+  }
   l=strlen1(s);
-  if(fpoolbp+l+1>=4000){error("float literal pool full");return 0;}
+  while(fpoolbp+l+1>fpoolcap)
+  {
+    if(fpoolcap)fpoolcap=fpoolcap*2;
+    else fpoolcap=1024;
+    chkmem(fpoolbuf=realloc(fpoolbuf,fpoolcap));
+  }
   i=fpoolptr++;
   fpooloff[i]=fpoolbp;
+  fpoolkind[i]=0;                    /* addwide marks its own */
   while(*s)fpoolbuf[fpoolbp++]=*s++;
   fpoolbuf[fpoolbp++]=0;
   return i;
@@ -6869,7 +6452,7 @@ func getfnctype(t:int)
 }
 func typget()
 {
-  if(typptr>=NUMTYP)
+  if(typptr>=numtyp)
   {
     numtyp=numtyp+NUMTYP;
     chkmem(typtab=realloc(typtab,sizeof(styp)*numtyp));
@@ -7100,19 +6683,6 @@ func makemethodname(d:*char,cls:*char,meth:*char)
   strcat(d,".");
   strcat(d,meth);
   return 1;
-}
-func findsym(sname:*char,syms:*ssym,ptr:int)
-{
-  var int:k;
-  /*fprintf(stderr,"sname=%s,ptr=%d\n",sname,ptr);*/
-  for(k=0;k<ptr;k++)
-  {
-    /*fprintf(stderr,"1");*/
-    if(strid(sname,syms[k].name))
-    {return syms+k;fprintf(stderr,"2\n");}
-    /*fprintf(stderr,"2");*/
-  }
-  return 0;
 }
 func outdec(n:int)
 {

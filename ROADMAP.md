@@ -1213,8 +1213,9 @@ What turns a teaching compiler into something you'd build a project with:
 - ✅ Robustness: the original compiler can loop or corrupt memory on malformed
   input — add limits / graceful errors. Fixed so far: non-constant array
   dimensions route through `constexpr()` instead of spinning; overlong numeric
-  literals, method names, identifiers, string literal pools, and float literal
-  pools now diagnose instead of overflowing or silently truncating; `lpp1` now
+  literals, method names and identifiers now diagnose instead of overflowing
+  or silently truncating, and the string and float literal pools, which first
+  diagnosed when full, now grow on demand; `lpp1` now
   returns nonzero on preprocessing errors and guards overlong source lines; the
   statement parser recovers at `;`/`}` instead of looping on unrecognized
   tokens or broken declarations (two hangs fixed), and an error-flood cap (30)
@@ -1254,6 +1255,16 @@ What turns a teaching compiler into something you'd build a project with:
     so on). The slot's link is now stored after the call too. The
     `method_slot_grow` golden test, built by the old compiler, fails on all
     five targets.
+  - ✅ **Compiler cleanup** (2026-12). The float and wide literal pool,
+    which held 200 entries and 4000 bytes per unit, now grows on demand.
+    `typget()` grew the type table whenever it was past its *first* 50
+    entries, not when it was full, so each new function type past that
+    point reallocated it; it now checks the capacity like the other growth
+    sites. Forty functions nothing called (the pre-IR i386 emitters
+    `_zpush`...`_zcall`, the parser variants `hcomma1`, `h1lor` and
+    `h1land`, `findsym`, `ssymtabfindsym` and `gggg`) and the unreachable
+    i386 code after the first `return` in `ct_ADDR()` and `modstk()` are
+    gone. No tracked unit's code changes on any target.
 
 ## M7 — Proof it's real 🟡
 

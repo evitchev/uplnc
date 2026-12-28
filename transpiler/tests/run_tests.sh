@@ -535,19 +535,29 @@ EMPTYINIT
         bad "long numeric literal diagnostic"
     fi
 
-    longfrac=$(printf '%044d' 0 | tr 0 2)
+    # The float and wide literal pool grows as needed. It once held 200
+    # entries and 4000 bytes; these 300 literals take 12 KB, and each must
+    # come out once, in order, with its own text and kind.
+    longfrac=$(printf '%042d' 0 | tr 0 2)
     {
-        printf 'func main(){\n'
-        for _ in $(seq 1 120); do printf '  return 1.%s;\n' "$longfrac"; done
-        printf '}\n'
+        printf 'func main(){\n  var double:d;\n  var long long:w;\n'
+        for i in $(seq 100 399); do
+            if [ $((i % 3)) = 0 ]; then printf '  w=99999999999%d;\n' "$i"
+            else printf '  d=%d.%s;\n' "$i" "$longfrac"; fi
+        done
+        printf '  return 0;\n}\n'
     } > "$TMPD/uplnc_float_pool.e"
+    for i in $(seq 100 399); do
+        if [ $((i % 3)) = 0 ]; then echo ".quad 99999999999$i"
+        else echo ".double $i.$longfrac"; fi
+    done > "$TMPD/uplnc_float_pool.want"
     if "$LPP" "$TMPD/uplnc_float_pool.e" 2>/dev/null \
-            | "$LANGC" -march=x86_64 > "$TMPD/uplnc_float_pool.s" 2>"$TMPD/uplnc_float_pool.err"; then
-        bad "float literal pool overflow exits nonzero"
-    elif grep -q 'float literal pool full' "$TMPD/uplnc_float_pool.s"; then
-        ok "float literal pool overflow diagnosed"
+            | "$LANGC" -march=x86_64 > "$TMPD/uplnc_float_pool.s" 2>"$TMPD/uplnc_float_pool.err" \
+        && sed -n 's/^[[:space:]]*\(\.double .*\|\.quad .*\)$/\1/p' \
+            "$TMPD/uplnc_float_pool.s" | cmp -s - "$TMPD/uplnc_float_pool.want"; then
+        ok "float and wide literal pool grows past 200 entries and 4000 bytes"
     else
-        bad "float literal pool overflow diagnostic"
+        bad "float and wide literal pool growth"
     fi
 
     # 63 characters is the limit (tests/progs/long_names.e uses it); a 64th
