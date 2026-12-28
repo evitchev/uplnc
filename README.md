@@ -50,6 +50,7 @@ commit. The original paper and raw archive are kept alongside for reference.
 | [`BOOTSTRAP.md`](BOOTSTRAP.md) | Bootstrapping plan + UPLNC feature/grammar inventory |
 | [`ROADMAP.md`](ROADMAP.md) | Direction: multi-target, multi-host, floating point, optimization, usability |
 | [`RETARGET.md`](RETARGET.md) | Design plan for a retargetable, multi-host backend |
+| [`PPC64-PLAN.md`](PPC64-PLAN.md) | ppc64le (ELFv2) backend port — ISA reference, plan, progress |
 | `uplnc-compiler-paper.pdf` | The full 134-page paper (design + implementation) |
 | `uplnc-eprint.tar.gz`, `uplnc-eprint/` | Original arXiv e-print archive and its extracted contents |
 
@@ -119,7 +120,7 @@ perl src/langdrv.pl -march=x86_64 examples/sort.e \
 
 The driver accepts `.e`, `.s`, and `.o` inputs, supports separate compilation
 with `-S` and `-c`, and selects the appropriate assembler/linker for `i386`,
-`x86_64`, `arm64`, `riscv64`, and `mips64`. The default target remains `i386`;
+`x86_64`, `arm64`, `riscv64`, `mips64`, and `ppc64le`. The default target remains `i386`;
 use `-march=x86_64` for a native build on a typical x86_64 host. Run
 `perl src/langdrv.pl --help` for the complete interface.
 
