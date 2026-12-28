@@ -233,7 +233,7 @@ method sbuf.split(i:int,col:int)
   if(!uoff)this->ulog(BU_SPLIT,i,col,0,0);
   tail=l[i].len-col;
   uoff++;
-  this->insline(i+1);
+  this->insline(i+1);          /* which counts the change in bfgen */
   uoff--;
   this->setcap(i+1,tail);
   for(j=0;j<tail;j++)l[i+1].s[j]=l[i].s[col+j];
@@ -247,7 +247,6 @@ method sbuf.split(i:int,col:int)
     l[i].mk=0;
   }
   dirty=1;
-  bfgen++;
   return 0;
 }
 
@@ -263,10 +262,9 @@ method sbuf.join(i:int)
   l[i].s[l[i].len]=0;
   l[i].mk=l[i].mk|l[i+1].mk;
   uoff++;
-  this->delline(i+1);
+  this->delline(i+1);          /* which counts the change in bfgen */
   uoff--;
   dirty=1;
-  bfgen++;
   return 0;
 }
 

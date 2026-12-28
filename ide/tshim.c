@@ -126,10 +126,11 @@ intptr_t tsh_poll(intptr_t fd, intptr_t ms)
 }
 
 /* wait up to ms (-1: no limit) for any of the n descriptors in fds (at most
- * 8; a negative one is skipped) to need attention -- readable, at EOF or
- * hung up, or in error, which the caller's read then reports: a mask with
- * bit i set for fds[i], 0 on timeout or a resize interruption (the caller
- * checks tsh_tookwinch), -1 on error */
+ * 8) to need attention -- readable, at EOF or hung up, or in error, which
+ * the caller's read then reports: a mask with bit i set for fds[i], 0 on
+ * timeout or a resize interruption (the caller checks tsh_tookwinch), -1 on
+ * error. A negative descriptor is skipped: POSIX has poll() ignore such an
+ * entry and set its revents to 0, so its bit is never set. */
 intptr_t tsh_pollv(const intptr_t *fds, intptr_t n, intptr_t ms)
 {
     struct pollfd p[8];
