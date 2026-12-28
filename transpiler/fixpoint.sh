@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Self-host fixpoint check for the UPLNC compiler (BOOTSTRAP.md §4).
 #
-# Usage:  ./fixpoint.sh [i386|x86_64|arm64|riscv64|mips64]   (default: i386)
+# Usage:  ./fixpoint.sh [i386|x86_64|arm64|riscv64|mips64|ppc64le]   (default: i386)
 #
 # Three generations of the compiler are produced and their *output* compared:
 #
@@ -34,9 +34,10 @@ die() { echo "fixpoint: $*" >&2; exit 1; }
 
 # --- per-arch configuration ----------------------------------------------
 # RUN prefixes the staged (cross-built) langc1/langc2 runs; empty means rely on
-# binfmt (or run natively). Only mips64 consults an override, via $QEMU_MIPS --
-# see RETARGET notes: the host's binfmt qemu may be older/laxer than CI's and
-# silently tolerate unaligned ld/sd, so a stricter qemu can be slotted in here.
+# binfmt (or run natively). The cross targets can consult overrides -- mips64
+# via $QEMU_MIPS, ppc64le via $QEMU_PPC64 -- see RETARGET notes: the host's
+# binfmt qemu may be older/laxer than CI's and silently tolerate unaligned
+# ld/sd, so a stricter qemu can be slotted in here.
 RUN=""
 case "$ARCH" in
 i386)
@@ -107,8 +108,25 @@ mips64)
     # since the system binfmt one may silently tolerate unaligned accesses.
     RUN="${QEMU_MIPS:-}"
     ;;
+ppc64le)
+    MARCH="-march=ppc64le"
+    # Cross-assemble/link with the ppc64le toolchain (binaries run via
+    # qemu-user binfmt on x86); on a native ppc64le host the plain `gcc`
+    # targets it. Cross builds must be static: qemu-ppc64le-static has no
+    # dynamic loader to interpret a PT_INTERP.
+    if command -v powerpc64le-linux-gnu-gcc >/dev/null; then
+        LINKER="powerpc64le-linux-gnu-gcc -static -w"
+    elif [ "$(uname -m)" = "ppc64le" ]; then
+        LINKER="gcc -no-pie -w"
+    else
+        die "ppc64le needs gcc-powerpc64le-linux-gnu (+ qemu-user-static to run on x86)"
+    fi
+    # QEMU_PPC64=/path/to/qemu-ppc64le-static runs the staged compilers through
+    # that emulator instead of binfmt.
+    RUN="${QEMU_PPC64:-}"
+    ;;
 *)
-    die "unknown arch '$ARCH' (use i386, x86_64, arm64, riscv64 or mips64)" ;;
+    die "unknown arch '$ARCH' (use i386, x86_64, arm64, riscv64, mips64 or ppc64le)" ;;
 esac
 echo "fixpoint: target = $ARCH"
 

@@ -641,19 +641,30 @@ func promote_locals(this:*scodegen)
     this->codes[cpos[i]].reg=creg[i];
     this->codes[cpos[i]].promid=0;   /* plain frame load, never re-promoted */
   }
-  if((!leaf)&&nused)
+  if(!leaf)
   {
-    /* Keep the ABI's call alignment unchanged. The saved registers occupy the
-       negative slots nearest the frame pointer; all prior negative frame slots
-       move below them. Positive incoming stack-argument offsets do not move. */
-    align=2*target.wordsize;
-    reserve=nused*target.wordsize;
-    if(reserve&(align-1))reserve=reserve+align-(reserve&(align-1));
-    prom_nreg=nused;
-    prom_shift=0-reserve;
-    for(i=0;i<n;i++)
-    if(promframeop(this->codes[i].code)&&(this->codes[i].arg<0))
-    this->codes[i].arg=this->codes[i].arg+prom_shift;
+    /* r29/r30 (RG_N0/RG_N1) are callee-saved per the ppc64 ELFv2 ABI, but the
+       other targets treat them as promotion-only. On ppc64 we MUST save them in
+       every non-leaf function: the caller may hold live values in r29/r30 across
+       our call, and our callees may clobber them. On other targets, only save
+       the registers we actually promote. */
+    var int:nreq;
+    if(target.arch==ARCH_PPC64)nreq=target.nnonleafreg;   /* always save r29/r30 */
+    else nreq=nused;
+    if(nreq)
+    {
+      /* Keep the ABI's call alignment unchanged. The saved registers occupy the
+         negative slots nearest the frame pointer; all prior negative frame slots
+         move below them. Positive incoming stack-argument offsets do not move. */
+      align=2*target.wordsize;
+      reserve=nreq*target.wordsize;
+      if(reserve&(align-1))reserve=reserve+align-(reserve&(align-1));
+      prom_nreg=nreq;
+      prom_shift=0-reserve;
+      for(i=0;i<n;i++)
+      if(promframeop(this->codes[i].code)&&(this->codes[i].arg<0))
+      this->codes[i].arg=this->codes[i].arg+prom_shift;
+    }
   }
 }
 func cg_print(*scodegen this)
@@ -2579,8 +2590,15 @@ func cd_write_ppc64(*scode:this)
     /* ELFv2 global entry: the callee sets up its own TOC, so a plain `bl` is
        enough. N64/riscv sign-extend a 32-bit int return per their psABI, but
        ELFv2 does not -- a getchar/fgetc returning int leaves the upper half of
-       r3 undefined, so sign-extend w3 like the x86_64 cltq. */
+       r3 undefined, so sign-extend w3 like the x86_64 cltq.
+       The nop after the call is the linker's TOC-restore slot: calls to
+       IFUNC libc symbols (strncpy/strcat/... -- glibc picks an optimized
+       variant at startup) go through a PLT stub even in a static link, the
+       stub clobbers r2, and the linker restores it HERE. Without the nop the
+       link fails: "call to `strncpy' lacks nop, can't restore toc". gcc
+       emits the same nop after every external call. */
     ot("bl ");outname(this->str);nl();
+    ol("nop");
     if(this->str)
     if(strid(this->str,"getchar")||strid(this->str,"getc")||strid(this->str,"fgetc"))
     ol("extsw 3, 3");
@@ -2594,6 +2612,7 @@ func cd_write_ppc64(*scode:this)
     ol("bctrl");   /* bctr does NOT set LR -- the callee's mflr would then
                       save the CALLER's stale return address and blr into the
                       caller's caller. gcc emits bctrl here for the same reason. */
+    ol("nop");     /* same TOC-restore slot as the bl above */
   }
   else if(this->code==CD_SPILLARGS)
   {
