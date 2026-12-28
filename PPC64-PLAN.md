@@ -355,9 +355,16 @@ matters only for float-typed locals/globals (4-byte lfs/stfs + frsp) and
   wide-pointer arch loop, the DRVARCH/TUIHOST host cases, and both cross
   xspec loops (shim ABI, text buffer). bench/bench.sh learned the ppc64le
   target (ALL_TARGETS, arg parsing, CC + qemu detection, native-arch match);
-  all 5 kernels pass. Verified standalone: section [10b] = 123 ok, 0 fail.
-- transpiler/fixpoint.sh (TODO 8): add the ppc64le self-host target.
-- Full suite + fixpoint on ppc64le; fix fallout (TODO 9).
+  all 5 kernels pass. Verified: section [10b] = 134 ok, 0 fail (full-suite
+  run; an earlier standalone note of 123 was stale).
+- transpiler/fixpoint.sh (TODO 8): DONE — ppc64le case added (cross
+  powerpc64le-linux-gnu-gcc -static, QEMU_PPC64 runner override). With the
+  callpad fix (section 11) the self-host reaches the fixpoint: stage-2 ==
+  stage-3 byte-for-byte for all 5 units.
+- Full suite + fixpoint on ppc64le (TODO 9): DONE — after the callpad 32->96
+  fix, run_tests.sh is 1056 passed / 0 failed (section [10b] = 134 ok /
+  0 fail), bench.sh ppc64le = 5/5 kernels checked, and ./fixpoint.sh ppc64le
+  reaches the fixpoint. No fallout to fix.
 - CI (TODO 10): add a ppc64le job to .github/workflows/ci.yml pinned to
   ubuntu-24.04 like the riscv64/mips64 jobs; update docs.
 

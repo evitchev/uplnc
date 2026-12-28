@@ -154,6 +154,32 @@ jobs:
           ./fixpoint.sh mips64
         working-directory: transpiler
 
+  fixpoint-ppc64le:
+    name: Self-host fixpoint (ppc64le, qemu)
+    # Pinned: ubuntu-latest is now 26.04, where qemu-user-static is only
+    # a virtual package and the install fails; 24.04 also keeps qemu 8.2.2,
+    # the version local strict-alignment MIPS checks are matched against.
+    runs-on: ubuntu-24.04
+    # No native ppc64le runner: cross-compile with gcc-powerpc64le-linux-gnu and
+    # run the ppc64le binaries via qemu-user-static (binfmt). Cross builds must
+    # be static (qemu-ppc64le-static has no dynamic loader). Gates the ppc64le
+    # self-host fixpoint and the run-correctness section of run_tests.sh.
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.x'
+      - name: Install ppc64le cross-toolchain + qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-powerpc64le-linux-gnu qemu-user-static binfmt-support
+      - name: Build, run the test suite, and the ppc64le fixpoint
+        run: |
+          ./build.sh
+          bash tests/run_tests.sh
+          ./fixpoint.sh ppc64le
+        working-directory: transpiler
+
   cross-compile:
     name: Cross-compile self-host (x86_64 host -> i386)
     runs-on: ubuntu-latest
