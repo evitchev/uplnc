@@ -392,7 +392,13 @@ STKLEAVE restores the promoted regs, then `addi 1,31,16` (sp = entry sp from
 OUR r31 — must happen before r31 is overwritten), then `ld 0,16(1)` / `mtlr 0`
 / `ld 31,-8(1)` from the entry-r1 slots.
 
-### 8b. The ELFv2 LR slot: 32-byte call dip (langc.e callpad())
+### 8b. The ELFv2 LR slot: call dip (langc.e callpad())
+
+> Update (section 11): the dip was later raised from 32 to 96 bytes. The LR slot
+> only needs 32, but a VARIADIC callee's Parameter Save Area spans
+> [bl_sp+32, bl_sp+96), so 32 left fprintf's r7/r8/r9 spills landing on the
+> caller's live slots. callpad() now returns 96 for ppc64. The text below
+> describes the original 32-byte LR-slot fix.
 
 ELFv2 saves the callee's LR 16 bytes ABOVE the entry sp — at
 [bl_sp+16, bl_sp+24). Our frame packs locals down to sp, so that slot lands on
@@ -522,3 +528,111 @@ which xmulreg_ppc64 already used).
 Fix: `srdi 3, 3, <l>`. Variable-count shifts (CD_SHL/CD_ASR/CD_SHR) keep
 the register forms `sld`/`srad`/`srd` — those are correct as emitted.
 Verified: ptrarith exits 42; expected.txt 117/117.
+
+## 11. ppc64le langc1 SIGSEGV on s2/langc.pp — RESOLVED: variadic fprintf clobbers the caller's Parameter Save Area
+
+### Reproduction
+Run from `transpiler/build/ppc64le/` (NOT from s2/ — `../../langc1` there
+resolves to the x86 stage-0 binary and dies silently under ppc64 qemu):
+
+    qemu-ppc64le-static ./langc1 -march=ppc64le < s2/langc.pp
+
+rc=139 (SIGSEGV). stdout truncated at ~28KB, ending mid-dump at `#:var cursret`.
+Binary `transpiler/build/ppc64le/langc1` was rebuilt Dec 26 23:22, AFTER the
+uncommitted codegen.e r29/r30 save/restore fix (23:15) — the fix is present
+(expressi prologue emits `std r29,-16(r31); std r30,-8(r31)` at 0x10ee0020).
+
+### Crash site (guest core, or live gdb stub)
+Two ways to read the ppc64 guest state. `coredumpctl`'s dumps are of the qemu
+process itself (host x86-64) — but qemu-user ALSO writes its OWN guest core,
+with ppc64 registers and memory, when the core size limit is nonzero. The
+limit is 0 by default, so raise it in the same command:
+
+    cd transpiler/build/ppc64le
+    (ulimit -c unlimited; qemu-ppc64le-static ./langc1 -march=ppc64le < s2/langc.pp)
+
+That writes `qemu_langc1_<date>-<time>_<pid>.core` in the current directory.
+Open it with:
+
+    gdb-multiarch -q -batch -ex 'file ./langc1' -ex 'core-file <the .core>' \
+        -ex 'info registers pc r1 r29' -ex 'bt 3'
+
+A core only matches the exact binary that produced it — the old cores in
+transpiler/ predate the Dec 26 23:22 rebuild, so make a fresh one after every
+rebuild. Alternatively attach live: `qemu-ppc64le-static -g 1234 ./langc1 ... &`
+then `gdb-multiarch -ex 'target remote :1234'`.
+
+Verified on the fresh core: pc=0x122d64c0 (__vfprintf_internal+32),
+r1=0x100000001130, r29=0x123f0c40 (a VALID enode — r29 is NOT clobbered; see
+"Root cause (CONFIRMED)" below), backtrace `__vfprintf_internal <- fprintf <- pretree`.
+
+`Backtrace stopped: previous frame inner to this frame (corrupt stack?)` is
+EXPECTED with our generated code and is not stack corruption: our argument
+pushes (`stdu r1,-16(r1); std r3,0(r1)`) overwrite the ELFv2 back-chain word
+at 0(r1), so gdb cannot unwind. Walk the saved-r31 chain by hand instead
+(saved r31 at r31+8 each frame).
+
+Crash in `__vfprintf_internal+32` (`stdu r1,-320(r1)`), called from `fprintf`
+<- `pretree`. r1 sits ~224 bytes above the stack bottom; the [stack] mapping
+is 0x100000001000-0x100000801000 (8MB) with a PROT_NONE guard below. The
+stdu write lands under the guard -> SIGSEGV. This is stack exhaustion, not a
+null deref.
+
+### Mechanism
+Stack holds 74,797 pretree frames, all returning to pretree+216 — the recursive
+`pretree(node->l)` call (langc.e:3662). Frame size 112 bytes. The saved-r31
+chain is intact (saved r31 at r31+8 = caller r31 = r31+112 each frame), so the
+recursion is genuine, not stack corruption.
+
+Every frame has node=0x123e79bf and ofil=0x123e8820. These are NOT literal-pool
+addresses and r29 was NOT clobbered (abicheck: no violation; the fresh guest
+core shows r29=0x123f0c40, a valid enode). 0x123e79bf/0x123e8820 are heap
+addresses (above `_end` = 0x123e1200) — they are the old r8/r7 register values
+that a variadic `fprintf` spilled into the caller's Parameter Save Area, landing
+on pretree's own node/ofil spill slots. So `node` became the stale r8 value
+0x123e79be (one word off the 0x...bf seen here because the slot dump reads the
+adjacent doubleword), and pretree recursed on that garbage pointer forever.
+node->l = *(0x123e79bf) reads heap garbage, never terminating.
+
+The outermost recursive pretree is called from expressi (0x10ee0000) at
+0x10ee0334: `pretree(node, stdout)` where the promoted local `node` lives in
+r29. r29 stays a valid enode throughout (expressi's prologue saves/restores it);
+the corruption is in pretree's OWN frame, not in r29 or in the argument.
+
+### Root cause (CONFIRMED)
+`callpad()` in langc.e returned 32 for ppc64 — enough for the ELFv2 link-register
+slot at [bl_sp+16, bl_sp+24), but NOT enough for a variadic callee's Parameter
+Save Area. Under ELFv2 a variadic callee (fprintf, printf, ...) may spill r3-r10
+into the caller's Parameter Save Area at [bl_sp+32, bl_sp+96): a 32-byte header
+plus at least 8 doublewords ("Parameter Save Area ... shall be at least 8
+doublewords", ELFv2-ABI). pretree's `fprintf(ofil, fmt)` call reserved only
+32 + 2*16 = 64 bytes, so fprintf's spills of r7/r8/r9 at 64(r1)..95(r1) landed
+on pretree's own ofil / node / saved-r29 slots. `node` became the stale r8 value
+and pretree recursed on it forever — the 74,797 identical frames. The earlier
+"r29 clobbered" and "literal-pool pointer" hypotheses were both wrong; the
+r29/r30 save fix in codegen.e is correct and stays (the ABI requires it), but it
+was never the cause. x86 stage-0 is unaffected: SysV x86-64 varargs do not use a
+caller-provided save area.
+
+### Proof
+1. abicheck.py over expressi: "no violation in 4 checked returns from calls
+   inside expressi" — no callee clobbers r1 or r14-r31; r29 reaches pretree
+   unchanged. SIGSEGV still in __vfprintf_internal.
+2. Fresh guest core (ulimit -c unlimited): pc=__vfprintf_internal+32,
+   r29=0x123f0c40 (valid enode), bt `__vfprintf_internal <- fprintf <- pretree`.
+3. Breakpoints on pretree's fprintf call (0x10b100a0) and return (0x10b100a4),
+   BEFORE the fix:
+       BEFORE: node slot=0x123f0c40  ofil slot=0x123c02f0  r29save=0x123f0c40
+               r7=0x123e8820  r8=0x123e79be  r9=0
+       AFTER:  node slot=0x123e79be  ofil slot=0x123e8820  r29save=0
+   The slots are overwritten by exactly the old r7/r8/r9 values.
+
+### Fix (run-verified)
+`callpad()` returns 96 for ppc64 (32-byte header + 8-doubleword Parameter Save
+Area), so nothing live sits in [bl_sp, bl_sp+96) at any call. 96 is a multiple
+of 16, so sp stays aligned; the existing single `Zsp=modstk(savezsp)` after the
+call still releases the dip and the pushed args, so bookkeeping stays symmetric.
+After rebuild, the same breakpoints show AFTER == BEFORE (slots survive fprintf),
+`qemu-ppc64le-static ./langc1 -march=ppc64le < s2/langc.pp` exits 0 with full
+output (0 errors, 317 functions), and `./fixpoint.sh ppc64le` reaches the
+fixpoint (stage-2 == stage-3 byte-for-byte).

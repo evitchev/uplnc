@@ -2514,19 +2514,26 @@ func doblock()
 }
 /* Stack padding before a call's argument pushes. The usual job is keeping sp
    16-byte aligned at the call boundary; nslots is the number of stack slots
-   the call will push. PPC64/ELFv2 needs more than alignment: the callee saves
-   its link register 16 bytes ABOVE its entry sp -- at [bl_sp+16, bl_sp+24) --
-   and our frame packs locals down to sp, so that slot would land on the two
-   locals nearest sp (calc.e readline: getchar's LR clobbered `over`, ferror's
-   clobbered `nul`, both read back as garbage). Every ppc64 call therefore
-   dips sp by 32 before the pushes: the callee's LR then lands in the dead dip
-   area, the same dead gap gcc's own ppc64 caller frames carry at the bottom
-   of the frame. 32 is a multiple of 16, so sp stays aligned; the dip and the
-   pushed args are all released by the single Zsp=modstk(savezsp) after the
-   call, so the bookkeeping stays symmetric. */
+   the call will push. PPC64/ELFv2 needs 96, not just alignment, for TWO
+   reasons. (1) The callee saves its link register 16 bytes ABOVE its entry
+   sp -- at [bl_sp+16, bl_sp+24) -- and our frame packs locals down to sp, so
+   that slot would land on the two locals nearest sp (calc.e readline:
+   getchar's LR clobbered `over`, ferror's clobbered `nul`). (2) A VARIADIC
+   callee (fprintf, printf, ...) may spill r3-r10 into the caller's Parameter
+   Save Area, which the ABI places at [bl_sp+32, bl_sp+96) -- 32-byte header
+   plus at least 8 doublewords (ELFv2-ABI "Parameter Save Area ... shall be
+   at least 8 doublewords"; the area always starts at SP+32). A 32-byte dip
+   only covers the LR slot, so fprintf's spills of r7/r8/r9 landed on the
+   caller's own ofil/node/r29save slots (pretree: node became the old r8
+   value, 0x123e79be, and the compiler recursed on that garbage pointer
+   forever -- the s2/langc.pp SIGSEGV). 96 bytes covers the header AND the
+   whole save area, so nothing live sits in [bl_sp, bl_sp+96). 96 is a
+   multiple of 16, so sp stays aligned; the dip and the pushed args are all
+   released by the single Zsp=modstk(savezsp) after the call, so the
+   bookkeeping stays symmetric. */
 func callpad(nslots:int)
 {
-  if(target.arch==ARCH_PPC64)return 32;
+  if(target.arch==ARCH_PPC64)return 96;
   return (((Zsp-nslots*target.stackslot)%16)+16)%16;
 }
 func modstk(newsp:int)
