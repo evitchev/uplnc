@@ -2588,9 +2588,13 @@ func cd_write_ppc64(*scode:this)
   if(this->code==CD_ZCALL)
   {
     /* ELFv2 global entry: the callee sets up its own TOC, so a plain `bl` is
-       enough. N64/riscv sign-extend a 32-bit int return per their psABI, but
-       ELFv2 does not -- a getchar/fgetc returning int leaves the upper half of
-       r3 undefined, so sign-extend w3 like the x86_64 cltq.
+       enough. The extsw after getchar/getc/fgetc is a redundant guard we
+       keep: the ELFv2 ABI's "Return Values" section already requires the
+       callee to place a char/short/int result in r3 "sign extended or zero
+       extended to 64 bits where necessary", and glibc's getchar complies --
+       `extsw r3,r29` before every blr. (The guard was added on the mistaken
+       assumption that ELFv2 leaves the upper half of r3 undefined; it is
+       harmless, so it stays.)
        The nop after the call is the linker's TOC-restore slot: calls to
        IFUNC libc symbols (strncpy/strcat/... -- glibc picks an optimized
        variant at startup) go through a PLT stub even in a static link, the
