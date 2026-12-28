@@ -1213,8 +1213,9 @@ What turns a teaching compiler into something you'd build a project with:
 - ✅ Robustness: the original compiler can loop or corrupt memory on malformed
   input — add limits / graceful errors. Fixed so far: non-constant array
   dimensions route through `constexpr()` instead of spinning; overlong numeric
-  literals, method names, identifiers, string literal pools, and float literal
-  pools now diagnose instead of overflowing or silently truncating; `lpp1` now
+  literals, method names and identifiers now diagnose instead of overflowing
+  or silently truncating, and the string and float literal pools, which first
+  diagnosed when full, now grow on demand; `lpp1` now
   returns nonzero on preprocessing errors and guards overlong source lines; the
   statement parser recovers at `;`/`}` instead of looping on unrecognized
   tokens or broken declarations (two hangs fixed), and an error-flood cap (30)
@@ -1242,6 +1243,28 @@ What turns a teaching compiler into something you'd build a project with:
     emission; and made LeakSanitizer/runtime failures unambiguously fail the
     harness. `fold_overflow.e` runs the target-width behavior on all five
     backends and is also a sanitizer seed.
+  - ✅ **A method slot lost when the field table grew** (2026-12). Each
+    struct member takes an entry in the compiler's field table, which starts
+    with room for 50 and grows inside `afield()`. A data member's link to
+    the next member was already stored only once `afield()` had returned.
+    A method slot's went straight into `fieldtab[ttop].next`, an address
+    computed before the call, so when that call grew the table the link
+    landed in the freed copy. The slot was lost, and every call to it failed
+    with "no such method". This hit a slot that was not its struct's first
+    member and happened to be the unit's 50th struct member (or 100th, and
+    so on). The slot's link is now stored after the call too. The
+    `method_slot_grow` golden test, built by the old compiler, fails on all
+    five targets.
+  - ✅ **Compiler cleanup** (2026-12). The float and wide literal pool,
+    which held 200 entries and 4000 bytes per unit, now grows on demand.
+    `typget()` grew the type table whenever it was past its *first* 50
+    entries, not when it was full, so each new function type past that
+    point reallocated it; it now checks the capacity like the other growth
+    sites. Forty functions nothing called (the pre-IR i386 emitters
+    `_zpush`...`_zcall`, the parser variants `hcomma1`, `h1lor` and
+    `h1land`, `findsym`, `ssymtabfindsym` and `gggg`) and the unreachable
+    i386 code after the first `return` in `ct_ADDR()` and `modstk()` are
+    gone. No tracked unit's code changes on any target.
 
 ## M7 — Proof it's real 🟡
 

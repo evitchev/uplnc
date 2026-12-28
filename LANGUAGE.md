@@ -786,7 +786,7 @@ The version 0 implementation diagnoses or restricts the following:
 | Resolved include path | 159 bytes (the including file's directory + the quoted name) |
 | Preprocessor macros | no fixed count (the table grows on demand); a definition is one line |
 | String literals | no fixed limit (the per-unit pool grows on demand) |
-| Floating and wide literals | 200 entries and a 4000-byte text pool per unit |
+| Floating and wide literals | no fixed limit (the per-unit pool grows on demand) |
 | Numeric token | 47 characters |
 | `switch` | 256 case labels |
 | Active loops/switches | 74 |
