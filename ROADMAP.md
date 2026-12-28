@@ -1242,6 +1242,18 @@ What turns a teaching compiler into something you'd build a project with:
     emission; and made LeakSanitizer/runtime failures unambiguously fail the
     harness. `fold_overflow.e` runs the target-width behavior on all five
     backends and is also a sanitizer seed.
+  - ✅ **A method slot lost when the field table grew** (2026-12). Each
+    struct member takes an entry in the compiler's field table, which starts
+    with room for 50 and grows inside `afield()`. A data member's link to
+    the next member was already stored only once `afield()` had returned.
+    A method slot's went straight into `fieldtab[ttop].next`, an address
+    computed before the call, so when that call grew the table the link
+    landed in the freed copy. The slot was lost, and every call to it failed
+    with "no such method". This hit a slot that was not its struct's first
+    member and happened to be the unit's 50th struct member (or 100th, and
+    so on). The slot's link is now stored after the call too. The
+    `method_slot_grow` golden test, built by the old compiler, fails on all
+    five targets.
 
 ## M7 — Proof it's real 🟡
 

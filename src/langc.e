@@ -726,10 +726,14 @@ func dostruct()
       }
       else
       {
+        var int:slotix;
         comment();outstr("assigning");
-        fieldtab[ttop].next=afield(t,fname,offs);
+        /* afield() may move fieldtab, so link the slot only once it returns:
+           `fieldtab[ttop].next=afield(...)` could store into the freed table */
+        slotix=afield(t,fname,offs);
+        fieldtab[ttop].next=slotix;
         nl();
-        ttop=fieldtab[ttop].next;
+        ttop=slotix;
       }
       /**top=afield(t,fname,offs);*/
       /*top=&fieldtab[*top].next;*/

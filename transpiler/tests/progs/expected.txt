@@ -119,6 +119,7 @@ fnptr_types 42
 varargs 42
 vararg_fp 42
 method_typed 42
+method_slot_grow 42
 uchar 42
 byte_ret 42
 struct_use 42
