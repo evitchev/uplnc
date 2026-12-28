@@ -1264,7 +1264,9 @@ What turns a teaching compiler into something you'd build a project with:
     `_zpush`...`_zcall`, the parser variants `hcomma1`, `h1lor` and
     `h1land`, `findsym`, `ssymtabfindsym` and `gggg`) and the unreachable
     i386 code after the first `return` in `ct_ADDR()` and `modstk()` are
-    gone. No tracked unit's code changes on any target.
+    gone. No tracked unit's code changes on any target. These three came
+    from an outside review, [`GEMINI-REVIEW.md`](GEMINI-REVIEW.md), which
+    also lists its ideas that are not on this roadmap yet.
 
 ## M7 — Proof it's real 🟡
 
