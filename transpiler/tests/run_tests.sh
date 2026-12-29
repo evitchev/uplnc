@@ -1507,6 +1507,7 @@ else
         bad "ppc64le calc build"
     fi
     gatebenches ppc64le
+    gatealign ppc64le "$PPC" "$TMPD/uplnc_ppc64_initarr.s"
 fi
 
 echo "[11] example utilities: examples/*.e build and run (M7 'proof it's real')"
