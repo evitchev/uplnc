@@ -612,7 +612,8 @@ Prefix increment/decrement evaluates to the new value; postfix evaluates to the
 old value.
 
 Array and structure lvalues decay to addresses when an ordinary scalar value is
-required. A bare function name and `&function` both produce its code address.
+required. A bare function name and `&function` both produce its code address;
+as a value, the bare name is an `int`, whatever the function returns.
 Because there is no function type, function addresses are stored in an `int` or
 other word-sized scalar and called with postfix `()`.
 
@@ -785,7 +786,7 @@ The version 0 implementation diagnoses or restricts the following:
 | Resolved include path | 159 bytes (the including file's directory + the quoted name) |
 | Preprocessor macros | no fixed count (the table grows on demand); a definition is one line |
 | String literals | no fixed limit (the per-unit pool grows on demand) |
-| Floating and wide literals | 200 entries and a 4000-byte text pool per unit |
+| Floating and wide literals | no fixed limit (the per-unit pool grows on demand) |
 | Numeric token | 47 characters |
 | `switch` | 256 case labels |
 | Active loops/switches | 74 |

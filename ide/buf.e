@@ -37,6 +37,8 @@ func statx(dirfd:int,n:*char,flags:int,mask:int,buf:*char);
 func umask(mask:int);
 var extern stderr:*int;
 
+var bfgen:int;            /* text changes so far, in every buffer */
+
 #define BF_STATX_MODE 2
 #define BF_AT_FDCWD -100
 #define BF_AT_SYMLINK 256
@@ -71,6 +73,7 @@ method sbuf.init()
   if(!l[0].s)bfoom();
   l[0].s[0]=0;
   l[0].len=0;
+  l[0].mk=0;
   dirty=0;
   u=0;un=0;utop=0;ua=0;usave=0;uoff=0;uopen=0;uhave=0;uy=0;ux=0;
   return 0;
@@ -124,14 +127,17 @@ method sbuf.insline(i:int)
     l[j].s=l[j-1].s;
     l[j].len=l[j-1].len;
     l[j].cap=l[j-1].cap;
+    l[j].mk=l[j-1].mk;
   }
   l[i].cap=BF_CHUNK;
   l[i].s=malloc(BF_CHUNK);
   if(!l[i].s)bfoom();
   l[i].s[0]=0;
   l[i].len=0;
+  l[i].mk=0;
   n=n+1;
   dirty=1;
+  bfgen++;
   return 0;
 }
 
@@ -144,7 +150,9 @@ method sbuf.delline(i:int)
   {
     l[0].s[0]=0;
     l[0].len=0;
+    l[0].mk=0;
     dirty=1;
+    bfgen++;
     return 0;
   }
   free(l[i].s);
@@ -153,9 +161,11 @@ method sbuf.delline(i:int)
     l[j].s=l[j+1].s;
     l[j].len=l[j+1].len;
     l[j].cap=l[j+1].cap;
+    l[j].mk=l[j+1].mk;
   }
   n=n-1;
   dirty=1;
+  bfgen++;
   return 0;
 }
 
@@ -171,6 +181,20 @@ method sbuf.llen(i:int)
   return l[i].len;
 }
 
+method sbuf.setmk(i:int,m:int,v:int)
+{
+  if((i<0)||(i>=n))return 0;
+  if(v)l[i].mk=l[i].mk|m;
+  else l[i].mk=l[i].mk&~m;
+  return 0;
+}
+
+method sbuf.ismk(i:int,m:int)
+{
+  if((i<0)||(i>=n))return 0;
+  return (l[i].mk&m)!=0;
+}
+
 method sbuf.insch(i:int,col:int,c:int)
 {
   var j:int;
@@ -183,6 +207,7 @@ method sbuf.insch(i:int,col:int,c:int)
   l[i].len=l[i].len+1;
   l[i].s[l[i].len]=0;
   dirty=1;
+  bfgen++;
   return 0;
 }
 
@@ -196,6 +221,7 @@ method sbuf.delch(i:int,col:int)
   l[i].len=l[i].len-1;
   l[i].s[l[i].len]=0;
   dirty=1;
+  bfgen++;
   return 0;
 }
 
@@ -207,7 +233,7 @@ method sbuf.split(i:int,col:int)
   if(!uoff)this->ulog(BU_SPLIT,i,col,0,0);
   tail=l[i].len-col;
   uoff++;
-  this->insline(i+1);
+  this->insline(i+1);          /* which counts the change in bfgen */
   uoff--;
   this->setcap(i+1,tail);
   for(j=0;j<tail;j++)l[i+1].s[j]=l[i].s[col+j];
@@ -215,6 +241,11 @@ method sbuf.split(i:int,col:int)
   l[i+1].len=tail;
   l[i].len=col;
   l[i].s[col]=0;
+  if(!col)
+  {
+    l[i+1].mk=l[i].mk;
+    l[i].mk=0;
+  }
   dirty=1;
   return 0;
 }
@@ -229,8 +260,9 @@ method sbuf.join(i:int)
   for(j=0;j<l[i+1].len;j++)l[i].s[at+j]=l[i+1].s[j];
   l[i].len=at+l[i+1].len;
   l[i].s[l[i].len]=0;
+  l[i].mk=l[i].mk|l[i+1].mk;
   uoff++;
-  this->delline(i+1);
+  this->delline(i+1);          /* which counts the change in bfgen */
   uoff--;
   dirty=1;
   return 0;
@@ -294,10 +326,11 @@ func bftempname(nm:*char):*char
 method sbuf.load(nm:*char)
 {
   var fp:*int;
-  var c,bad:int;
+  var c,bad,g:int;
   var sbuf:t;
   fp=fopen(nm,"r");
   if(!fp)return 0;
+  g=bfgen;
   t.init();
   t.uoff=1;                      /* a loaded text starts with no history */
   while((c=fgetc(fp))>=0)
@@ -311,10 +344,12 @@ method sbuf.load(nm:*char)
   }
   bad=ferror(fp);
   if(fclose(fp))bad=1;
+  bfgen=g;
   if(bad){t.done();return 0;}
   /* a trailing newline ended the last line: drop the empty line it opened,
      but never below the one line the buffer always keeps */
   if((t.n>1)&&(t.l[t.n-1].len==0))t.delline(t.n-1);
+  bfgen=g;
   /* The complete replacement is now known-good. Steal its allocations only
      now, so every fopen/fgetc/fclose failure leaves this buffer untouched.
      done() also drops this buffer's undo log, which described the old text. */

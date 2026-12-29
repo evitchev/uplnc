@@ -47,6 +47,7 @@ float_global 42
 float_arith 42
 float_fromint 42
 global_double 42
+global_align 42
 double_array 42
 double_ptr 42
 double_array_write 42
@@ -114,9 +115,11 @@ fnptr 42
 fnptr_nest 42
 fnptr_promote 42
 fnptr_spill 42
+fnptr_types 42
 varargs 42
 vararg_fp 42
 method_typed 42
+method_slot_grow 42
 uchar 42
 byte_ret 42
 struct_use 42

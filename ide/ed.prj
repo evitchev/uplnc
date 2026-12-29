@@ -5,4 +5,7 @@ menu.e
 build.e
 buf.e
 tui.e
+debug.e
+gdb.e
+mi.e
 tshim.c

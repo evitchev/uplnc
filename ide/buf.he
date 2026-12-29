@@ -9,7 +9,21 @@
    Undo: every primitive that changes the text also appends a record of it to
    the buffer's undo log, so no editing command can bypass undo. The editor
    only says where one undo step ends and the next begins (mark); undo and
-   redo then replay a whole group of records backwards or forwards. */
+   redo then replay a whole group of records backwards or forwards.
+
+   Marks: each line carries marks the editor sets (setmk) -- a breakpoint,
+   the debugger's execution line -- and the primitives move them with the
+   text, so a mark stays on its statement through any edit: an inserted
+   line has none, a deleted line takes its own away, a split at column 0
+   moves them down with the text, and a join keeps what either line had.
+   Undo and redo replay the same primitives, so the marks follow them too.
+   A mark is not text: setting one leaves the buffer clean and is not
+   undone.
+
+   Changes: every primitive that changes text adds one to bfgen, a count
+   shared by all buffers, so the debugger can tell whether anything was
+   edited since its build. A load builds a new text and leaves it as it
+   was. */
 
 #define BF_CHUNK 64      /* initial per-line capacity, doubled as needed */
 #define BF_ROWS0 64      /* initial line-slot count, doubled as needed */
@@ -24,12 +38,17 @@
 #define BU_DELLINE 7     /* delline(y), which removed text (ch=1: it was the
                             only line, so it was emptied in place) */
 
+/* line marks */
+#define BM_BREAK 1       /* a breakpoint is set on the line */
+#define BM_EXEC 2        /* the debugged program stopped on it */
+
 func bfexists(nm:*char); /* path exists, including a dangling symlink */
 
 struct sbline{
   *char s;               /* NUL-terminated text */
   int len;               /* bytes before the NUL */
   int cap;               /* bytes allocated for s */
+  int mk;                /* its marks: BM_* */
 };
 
 struct sbundo{
@@ -77,4 +96,6 @@ struct sbuf{
   func ulog;             /* append a record of one change (the primitives) */
   func upush;            /* append one record, growing the log */
   func utrim;            /* drop the records from index i on */
+  func setmk;            /* set (v nonzero) or clear marks m on line i */
+  func ismk;             /* does line i have any of marks m */
 };

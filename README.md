@@ -51,6 +51,7 @@ commit. The original paper and raw archive are kept alongside for reference.
 | [`ROADMAP.md`](ROADMAP.md) | Direction: multi-target, multi-host, floating point, optimization, usability |
 | [`RETARGET.md`](RETARGET.md) | Design plan for a retargetable, multi-host backend |
 | [`PPC64-PLAN.md`](PPC64-PLAN.md) | ppc64le (ELFv2) backend port — ISA reference, plan, progress |
+| [`GEMINI-REVIEW.md`](GEMINI-REVIEW.md) | An outside review (Google Gemini, 2026-12): what it found, and its effect on the plans |
 | `uplnc-compiler-paper.pdf` | The full 134-page paper (design + implementation) |
 | `uplnc-eprint.tar.gz`, `uplnc-eprint/` | Original arXiv e-print archive and its extracted contents |
 

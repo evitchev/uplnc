@@ -155,6 +155,34 @@ M4.)*
   literal pool gets word-aligned on the strict target so `ldc1` doesn't fault.
   All 30 FP golden progs run on mips64 — full FP parity across all five ISAs,
   validated under a strict (CI-matching qemu 8.2) emulator
+- ✅ **Globals aligned on every target** (2026-12). The targets that tolerate
+  misalignment had kept i386's 4-byte `.comm` alignment, as described in the
+  mips64 entry above.
+  - *What was misaligned:* every uninitialized 8-byte global on x86_64, arm64
+    and riscv64 (`.comm name,8,4`), and every double and long long on i386.
+  - *Why it mattered:* riscv hardware may trap to emulate a misaligned load.
+    LeakSanitizer looks for pointers only at aligned addresses, so in the IDE
+    it reported every heap block a global pointed to as leaked.
+  - *The fix:* a `.comm` now asks for the word size, and for 8 for a 64-bit
+    scalar or an array of them (`commalign`). A char still asks for 1.
+  - *What changed:* only `.comm` lines. That is 264 globals in the tree on
+    each 64-bit target, 4 on i386, and none on mips64.
+  - *Test:* the new `global_align` golden test, built by the old compiler,
+    fails on all four targets that changed.
+
+  **Still 4-aligned off mips:** struct fields, which `roundup` lays out in
+  4-byte steps. On x86_64 a pointer after a char member sits at offset 4.
+  That needs a layout change of its own, which changes struct sizes.
+- ✅ **Functions 16-byte aligned on arm64 and riscv64, not 64 KiB** (2026-12).
+  The shared ELF setup aligned every function, and every initialized global,
+  with `.align 16`. x86's GAS counts that in bytes, but on arm64 and riscv
+  (as on ppc) `.align n` means 2^n. Each function was therefore padded to a
+  64 KiB boundary. `target.dir_align` is now `.balign 16`, which counts bytes
+  on every GAS target; mips64 keeps its own `.align 3`.
+  - *Size:* the compiler's own binary shrinks from 36.2 MB to 0.93 MB on
+    arm64, and from 36.1 MB to 0.75 MB on riscv64.
+  - *x86:* the i386 and x86_64 objects of every tracked unit are
+    byte-identical.
 - ✅ **PPC64LE (POWER8+, ELFv2)** backend — `cd_write_ppc64`: `r3` accumulator,
   `r4` 2nd operand, `r11`/`r12` scratch, `r31`/`sp` frame, per-function TOC in
   `r2` (`.LCF<n>` anchor + `addis`/`addi` with `@ha`/`@l`). **Little-endian**
@@ -843,6 +871,17 @@ What turns a teaching compiler into something you'd build a project with:
     address PUSH (no matching POP), mispairing it with a later operand POP so
     the indirect call jumped through garbage (SIGSEGV). Both passes now treat
     `CD_ICALL` like `CD_ZCALL`; `fnptr_promote`/`fnptr_spill` regression tests.
+    Follow-up (2026-12): a bare function name used as a value kept the
+    function's *return* type, so wherever that type changes the code the
+    address went wrong -- a `double` function's address was converted from
+    a double (`h=dd;` stored garbage, and a call through `h` crashed),
+    passed down the FP argument path, and compared as a double, on all five
+    targets; on i386 a `long long` function's name compared as a 64-bit
+    pair. `rvalue()` and `cttype()` now type the bare name as an `int`, as
+    `&f` already gave the plain address. No tracked unit changes on any
+    target, with or without `-g`; the `fnptr_types` golden test checks
+    every return type stored, passed, compared, tested and chosen by `?:`,
+    and fails on every backend without the fix.
   - ✅ **Variadic functions** — `func f(a:int,...)` can now be *defined*, not
     just called: `vastart()` in the body yields a `*int` to the first variadic
     argument, and the varargs are word-size values at `p[0]`, `p[1]`, ....
@@ -1007,6 +1046,50 @@ What turns a teaching compiler into something you'd build a project with:
     reach. Harness checks pin the 1023/1024 boundary in lpp1 and in raw langc,
     and a generated program with 600 macros, a 1023-byte `#define`, and a
     1023-byte line runs natively.
+  - ⏳ **Conditional preprocessing** — `#ifdef`, `#ifndef`, `#else` and
+    `#endif` in lpp1, with C's meaning, for two uses. *Header guards*: a
+    header cannot be included twice today, because its macros are expanded
+    inside its own second `#define`s (`#define MR_RESULT 1` arrives as
+    `#define 1 1`, "wrong macro name"), so a unit that includes `gdb.he`
+    must not also include `mi.he`, which `gdb.he` includes. *Per-target
+    code*: this also needs a predefined name for each target, which lpp1
+    does not have (it could come from the driver's `-march`). Today lpp1
+    passes the four directives through, and langc rejects each as a wrong
+    top-level declaration. Stage 0 is the harder part (found in review).
+    The transpiler hands directives to C's preprocessor unchanged, but
+    parses and infers types from everything around them first, both
+    branches included. So an inactive branch can change the translation:
+    with `USEINT` defined, an `#ifdef USEINT` branch whose `f` returns an
+    integer and an `#else` branch whose `f` returns a pointer still give
+    `void * f()`. A directive inside a `struct` is a syntax error. Stage 0
+    translates only `src/`, so the plan must pick one of three: the
+    transpiler selects the active branches before it parses; it learns to
+    parse and infer around conditionals; or `src/` keeps to a subset it is
+    shown to handle (possibly none).
+  - ⏳ **`static` for file-private names** — internal linkage for top-level
+    functions and variables. Every top-level name is global today, so units
+    keep apart by prefixes: five IDE units each have a private
+    string-length helper, under five names (`strlen2`, `mnstrlen`, `bmlen`,
+    `gdlen`, `milen`). `static` is a syntax error today ("wrong
+    declaration- top level"). A `static` function or initialized variable
+    needs only to lose its `.globl` and its DWARF `DW_AT_external`. An
+    uninitialized variable is another matter (found in review): it is a
+    common symbol (`.comm`), global without any `.globl`, so two units that
+    each declare `var int:a;` share one `a` today. A `static` one needs
+    `.local` before its `.comm`, which on x86_64 gave two units an `a`
+    each, or a `.bss` slot of its own. C's other `static`, a local that
+    keeps its value between calls, is a separate question.
+  - ⏳ **Typed indirect calls** — an indirect call returns `int` and takes
+    only integer and pointer arguments (LANGUAGE.md §9.2). A pointer result
+    works once stored in a pointer variable (`p=f(0);`) but not in place
+    (`f(0)[0]` is "need a pointer"), and a `double` can be neither passed
+    nor returned. A function address lives in an `int`, so the call site
+    has no type to go by: the design question is how a program says what
+    it calls (a typed function-pointer declaration, or a type written at
+    the call). The IDE's case is in IDE.md §6: handler tables whose
+    handlers return pointers. A bug found while writing this entry, a bare
+    function name typed as what the function returns, is fixed (see
+    Function pointers above).
 - ✅ A written **language specification v0** — [`LANGUAGE.md`](LANGUAGE.md)
   defines the current preprocessor and lexical rules, prefix type grammar,
   target data models, declarations, functions and methods, control flow,
@@ -1125,7 +1208,8 @@ What turns a teaching compiler into something you'd build a project with:
       covers `tsh_spawn` on every backend; `[15]` reads a program's output
       off the user screen (`screen.py --alt`), passes quoted arguments, and
       stops a spinning program with a real Ctrl-C (`ptyrun.py ctty`). Not
-      yet: case-insensitive search; incremental project builds (IDE.md §7).
+      yet: case-insensitive search; a key for Redo; incremental project
+      builds (IDE.md §7.1).
     - ✅ **Phase 2 slice 2a: the gdb/MI parser and a gdb session**
       (2026-11), the debugger's plumbing below its UI. `mi.e` parses gdb's
       machine-interface records into tuples and lists walked by dotted
@@ -1139,14 +1223,35 @@ What turns a teaching compiler into something you'd build a project with:
       which CI's two test jobs now do (so `[12]`'s debugger checks run
       there too). Every child the shim starts now gets SIGPIPE's default
       back. Every wait runs against a monotonic clock (`tsh_clock`; a
-      review found the first version counting records, not time). Next:
-      slice 2b, breakpoints and stepping in the editor (IDE.md §7).
+      review found the first version counting records, not time).
+    - ✅ **Phase 2 slice 2b: the debugger in the editor** (2026-12).
+      Ctrl-F8 sets a breakpoint, its line red; F7, F8 and F4 trace into,
+      step over and run to the cursor, Ctrl-F9 runs or continues, and
+      Ctrl-F2 resets. The first of them builds (every build now carries
+      `-g`), starts gdb with every breakpoint, and starts the program. The
+      line it stops at is lit, in whichever file, which opens; stepping off
+      the end of main ends the program. The program's own terminal is the
+      Output pane, and keys go to it while it runs (Ctrl-C breaks in).
+      `debug.e` holds the session; the shim's new `tsh_pollv` lets the
+      editor wait on the keyboard, gdb and the program at once; and
+      breakpoints and the execution line are buffer marks that move with
+      the text. An edit since the build asks "Source modified, rebuild?".
+      With no breakpoint set Ctrl-F9 runs as before, and without gdb the
+      debugger keys say why. Tests: marks in `buftest` on all five
+      backends, `tsh_pollv` in `shimtest`, and seven pseudo-terminal
+      sessions in `[16]`, read through `screen.py --bg`. Found on the way:
+      off the strict targets `langc` aligns 8-byte globals to 4 bytes
+      (`.comm x,8,4`), which hides every pointer they hold from
+      LeakSanitizer (IDE.md §7, slice 2b's findings). Next: slice 2c, the
+      watch and call-stack windows; IDE.md §7.1 lists all the IDE's
+      outstanding work.
 - 💭 Module/namespace system; package layout
 - ✅ Robustness: the original compiler can loop or corrupt memory on malformed
   input — add limits / graceful errors. Fixed so far: non-constant array
   dimensions route through `constexpr()` instead of spinning; overlong numeric
-  literals, method names, identifiers, string literal pools, and float literal
-  pools now diagnose instead of overflowing or silently truncating; `lpp1` now
+  literals, method names and identifiers now diagnose instead of overflowing
+  or silently truncating, and the string and float literal pools, which first
+  diagnosed when full, now grow on demand; `lpp1` now
   returns nonzero on preprocessing errors and guards overlong source lines; the
   statement parser recovers at `;`/`}` instead of looping on unrecognized
   tokens or broken declarations (two hangs fixed), and an error-flood cap (30)
@@ -1174,6 +1279,30 @@ What turns a teaching compiler into something you'd build a project with:
     emission; and made LeakSanitizer/runtime failures unambiguously fail the
     harness. `fold_overflow.e` runs the target-width behavior on all five
     backends and is also a sanitizer seed.
+  - ✅ **A method slot lost when the field table grew** (2026-12). Each
+    struct member takes an entry in the compiler's field table, which starts
+    with room for 50 and grows inside `afield()`. A data member's link to
+    the next member was already stored only once `afield()` had returned.
+    A method slot's went straight into `fieldtab[ttop].next`, an address
+    computed before the call, so when that call grew the table the link
+    landed in the freed copy. The slot was lost, and every call to it failed
+    with "no such method". This hit a slot that was not its struct's first
+    member and happened to be the unit's 50th struct member (or 100th, and
+    so on). The slot's link is now stored after the call too. The
+    `method_slot_grow` golden test, built by the old compiler, fails on all
+    five targets.
+  - ✅ **Compiler cleanup** (2026-12). The float and wide literal pool,
+    which held 200 entries and 4000 bytes per unit, now grows on demand.
+    `typget()` grew the type table whenever it was past its *first* 50
+    entries, not when it was full, so each new function type past that
+    point reallocated it; it now checks the capacity like the other growth
+    sites. Forty functions nothing called (the pre-IR i386 emitters
+    `_zpush`...`_zcall`, the parser variants `hcomma1`, `h1lor` and
+    `h1land`, `findsym`, `ssymtabfindsym` and `gggg`) and the unreachable
+    i386 code after the first `return` in `ct_ADDR()` and `modstk()` are
+    gone. No tracked unit's code changes on any target. These three came
+    from an outside review, [`GEMINI-REVIEW.md`](GEMINI-REVIEW.md), which
+    also lists its ideas that are not on this roadmap yet.
 
 ## M7 — Proof it's real 🟡
 
