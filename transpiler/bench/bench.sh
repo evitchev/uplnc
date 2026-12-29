@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 
 DRIVER=../src/langdrv.pl
 BENCHES=(sieve fib matmul strops mandel)
-ALL_TARGETS=(i386 x86_64 arm64 riscv64 mips64)
+ALL_TARGETS=(i386 x86_64 arm64 riscv64 mips64 ppc64le)
 TARGETS=()
 TIMERUNS=3
 DOTIME=1
@@ -38,7 +38,7 @@ while [ $# -gt 0 ]; do
         shift
         [ $# -gt 0 ] || usage
         case "$1" in
-        i386|x86_64|arm64|riscv64|mips64) TARGETS+=("$1") ;;
+        i386|x86_64|arm64|riscv64|mips64|ppc64le) TARGETS+=("$1") ;;
         *) echo "bench.sh: unsupported target '$1'" >&2; usage ;;
         esac
         ;;
@@ -69,6 +69,7 @@ host_arch() {
     aarch64) echo arm64 ;;
     riscv64) echo riscv64 ;;
     mips64) echo mips64 ;;
+    ppc64le) echo ppc64le ;;
     *) echo unknown ;;
     esac
 }
@@ -119,6 +120,13 @@ tool_for() {
             echo "gcc -no-pie -mno-abicalls -fno-pic -G 0"
         fi
         ;;
+    ppc64le)
+        if command -v powerpc64le-linux-gnu-gcc >/dev/null; then
+            echo "powerpc64le-linux-gnu-gcc -static"
+        elif [ "$HOSTARCH" = ppc64le ] && command -v gcc >/dev/null; then
+            echo "gcc -no-pie"
+        fi
+        ;;
     esac
 }
 
@@ -135,12 +143,13 @@ runner_for() {
         elif command -v qemu-mips64-static >/dev/null; then echo "qemu-mips64-static"
         fi
         ;;
+    ppc64le) command -v qemu-ppc64le-static >/dev/null && echo "qemu-ppc64le-static" ;;
     esac
 }
 
 direct_compatible() {
     case "$HOSTARCH:$1" in
-    x86_64:x86_64|x86_64:i386|i386:i386|arm64:arm64|riscv64:riscv64|mips64:mips64)
+    x86_64:x86_64|x86_64:i386|i386:i386|arm64:arm64|riscv64:riscv64|mips64:mips64|ppc64le:ppc64le)
         return 0 ;;
     *) return 1 ;;
     esac

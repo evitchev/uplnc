@@ -28,7 +28,11 @@ self-hosting native toolchain on a given machine.
 - Parse → **`scode` / `CD_*` IR** → assembly. The ~60 `CD_*` opcodes in
   `src/codegen.he` (buffered as `scode` items) are already an abstract
   instruction set — a backend seam exists, it just isn't *clean* yet.
-- Target = i386 only; ABI = cdecl + glibc; assembler = AT&T via `gcc`.
+- Target = i386 originally; the backend seam now also carries **x86_64, arm64,
+  riscv64, mips64, and ppc64le** — six targets, each self-hosting to a fixpoint
+  (`fixpoint.sh <arch>`). Per-target ABI/assembler: i386 cdecl + glibc, x86_64
+  SysV, arm64/riscv64/mips64/ppc64le per their LP64 ABIs; AT&T syntax via the
+  cross `gcc` (qemu-user to run the cross binaries).
 - Host = x86_64 (the `uplnc2c` stage-0 is a native 64-bit C program).
 - `WORDSIZE 4` (in `tlangc.he`) does double duty (see the word-size split below).
 

@@ -395,6 +395,8 @@ func parseopt(argc:int,argv:**char)
     {archsel=ARCH_RISCV;}
     else if(strid(argv[i],"-march=mips64"))
     {archsel=ARCH_MIPS;}
+    else if(strid(argv[i],"-march=ppc64le"))
+    {archsel=ARCH_PPC64;}
     else if(*argv[i]=='-')
     {
       fprintf(stderr,"option:\n");
@@ -2501,12 +2503,54 @@ func doblock()
   Zsp=modstk(bsp);
   ssymtabcut(&locsymtab,blev);
 }
+/* Stack padding before a call's argument pushes. The usual job is keeping sp
+   16-byte aligned at the call boundary; nslots is the number of stack slots
+   the call will push. PPC64/ELFv2 needs 96, not just alignment, for TWO
+   reasons. (1) The callee saves its link register 16 bytes ABOVE its entry
+   sp -- at [bl_sp+16, bl_sp+24) -- and our frame packs locals down to sp, so
+   that slot would land on the two locals nearest sp (calc.e readline:
+   getchar's LR clobbered `over`, ferror's clobbered `nul`). (2) A VARIADIC
+   callee (fprintf, printf, ...) may spill r3-r10 into the caller's Parameter
+   Save Area, which the ABI places at [bl_sp+32, bl_sp+96) -- 32-byte header
+   plus at least 8 doublewords (ELFv2-ABI "Parameter Save Area ... shall be
+   at least 8 doublewords"; the area always starts at SP+32). A 32-byte dip
+   only covers the LR slot, so fprintf's spills of r7/r8/r9 landed on the
+   caller's own ofil/node/r29save slots (pretree: node became the old r8
+   value, 0x123e79be, and the compiler recursed on that garbage pointer
+   forever -- the s2/langc.pp SIGSEGV). 96 bytes covers the header AND the
+   whole save area, so nothing live sits in [bl_sp, bl_sp+96). 96 is a
+   multiple of 16, so sp stays aligned; the dip and the pushed args are all
+   released by the single Zsp=modstk(savezsp) after the call, so the
+   bookkeeping stays symmetric. */
+func callpad(nslots:int)
+{
+  if(target.arch==ARCH_PPC64)return 96;
+  return (((Zsp-nslots*target.stackslot)%16)+16)%16;
+}
 func modstk(newsp:int)
 {
   var int:k;
   k=newsp-Zsp;
   if(!k)return newsp;
   cmodstk(k);
+  return newsp;
+}
+/* Stack-pointer adjustment for the callpad dip/restore around a call site.
+   On ppc64 these lower as CD_CALLPAD instead of CD_MODSTK: peephole rule C
+   merges adjacent CD_MODSTK pairs, and a call's post-call restore sits right
+   before the next call's pre-call dip -- merged, the two +/-32 cancel and the
+   32-byte ELFv2 LR dead zone disappears, so every callee's `std 0,16(1)`
+   lands on the caller's live frame (the matmul bench: a second call to
+   matmul() corrupted the caller's global `a[0]`). CD_CALLPAD lowers exactly
+   like CD_MODSTK on ppc64 but rule C never touches it. Other targets keep the
+   plain CD_MODSTK: their pads are alignment-only and merging is harmless. */
+func modstkpad(newsp:int)
+{
+  var int:k;
+  k=newsp-Zsp;
+  if(!k)return newsp;
+  if(target.arch==ARCH_PPC64)ccallpadstk(k);
+  else cmodstk(k);
   return newsp;
 }
 /* `[]` local init: hold one element's parsed tree until the count (and so the
@@ -3157,6 +3201,7 @@ func inittarget()
   else if(archsel==ARCH_ARM64)inittgt_arm64();
   else if(archsel==ARCH_RISCV)inittgt_riscv();
   else if(archsel==ARCH_MIPS)inittarget_mips();
+  else if(archsel==ARCH_PPC64)inittgt_ppc64();
   else inittarget_i386();
 }
 /* ELF/GAS directives are shared by i386 and x86_64; only arch + word size
@@ -3265,6 +3310,26 @@ func inittarget_mips()
   target.directop=1;   /* op lowerings read the 2nd operand via r2nd() */
   target.nlocalreg=4;  /* $8..$11 ($a4..$a7, dead in a leaf): leaf promotion */
   target.nnonleafreg=2;/* $16/$17 ($18/$19 wired but unused, see arm64 note) */
+}
+func inittgt_ppc64()
+{
+  inittarget_elf();
+  target.arch=ARCH_PPC64;
+  target.wordsize=8;   /* PPC64 ELFv2 LP64: int==pointer==8 bytes (little-endian) */
+  target.stackslot=16; /* ELFv2 requires sp 16-byte aligned at every call boundary,
+                          so every operand-stack slot is 16 bytes like on arm64 */
+  target.nargreg=8;    /* r3..r10; FP args travel as raw bits in these (the
+                          variadic convention -- what printf reads), so 8 is
+                          needed just like on riscv/mips */
+  target.nsavereg=3;   /* RG_B/RG_C/RG_E are r8/r9/r10: caller-saved (csrsave=0),
+                          clear of the r11/r12 scratch and of r13 (TLS) */
+  target.directop=1;   /* op lowerings read the 2nd operand via r2nd() */
+  target.nlocalreg=3;  /* r5..r7 (dead arg regs in a leaf, caller-saved):
+                          leaf promotion. Only 3 -- the free caller-saved pool
+                          is r5..r10 and the regspill saves take r8..r10; a
+                          4th promotion register would not fit (arm64 precedent:
+                          unused promotions measured as static cost, no win) */
+  target.nnonleafreg=2;/* r29/r30 (r31 is the frame pointer, unused for promotion) */
 }
 func printlab(label:int)
 {
@@ -4676,18 +4741,19 @@ func ct_FUNC(node:*enode,lval:*elval)
          param); if the args overflow past the argument registers it would spill
          to the stack at an offset the callee does not expect -- reject cleanly. */
       if(structret&&(cnt>target.nargreg))error("a struct-returning call with this many arguments is not supported yet");
-      /* RISC-V and MIPS pass FP args as raw bits in the *integer* registers (the
-         variadic convention -- what printf reads), so they take the integer path
-         below; only x86_64/arm64 use the separate FP-register marshaling. A
-         struct-returning call always takes the integer path. A call to a KNOWN
-         VARIADIC function also takes it on x86_64/arm64: its FP args are all in
-         the variadic tail (FP named params are rejected at the definition), and
+      /* RISC-V, MIPS and PPC64 pass FP args as raw bits in the *integer*
+         registers (the variadic convention -- what printf reads), so they take
+         the integer path below; only x86_64/arm64 use the separate FP-register
+         marshaling. A struct-returning call always takes the integer path. A
+         call to a KNOWN VARIADIC function also takes it on x86_64/arm64: its
+         FP args are all in the variadic tail (FP named params are rejected at
+         the definition), and
          the callee's va-area spill only captures the integer registers -- so
          their raw bits travel in integer slots, fpush + the integer marshal.
          External C variadic interop is unchanged: without a `...` prototype the
          call cannot know, and keeps the plain SysV/AAPCS FP marshaling. */
       if((cfp>0)&&(!structret)&&(target.arch!=ARCH_RISCV)&&(target.arch!=ARCH_MIPS)
-      &&(!l->leaf.idx->isva))
+      &&(target.arch!=ARCH_PPC64)&&(!l->leaf.idx->isva))
       {
         /* FP marshaling: doubles -> %xmm0../d0.., ints/ptrs -> %rdi../x0..
            (slot offsets use stackslot: 8 on x86_64, 16 on arm64). On arm64 the
@@ -4698,8 +4764,8 @@ func ct_FUNC(node:*enode,lval:*elval)
         /* both guards firing means cnt could exceed atypes[32]; bail before the
            write loop overruns it (error() does not stop execution on its own) */
         if((cint>6)||(cfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
-        pad=(((Zsp-cnt*target.stackslot)%16)+16)%16;
-        if(pad)Zsp=modstk(Zsp-pad);
+        pad=callpad(cnt);
+        if(pad)Zsp=modstkpad(Zsp-pad);
         j=cnt-1;rr=r;
         while(rr){k=treetocode(rr->l,&lval2);if(k)rvalue(&lval2);
           if(isfp(lval2.typ))fpush();else zpush();
@@ -4711,7 +4777,7 @@ func ct_FUNC(node:*enode,lval:*elval)
           else{margint(i*target.stackslot,ireg);ireg=ireg+1;}
         }
         zcall(l->leaf.idx->name,freg);   /* %al = #xmm regs (x86_64 varargs) */
-        Zsp=modstk(savezsp);
+        Zsp=modstkpad(savezsp);
       }
       else
       {
@@ -4719,9 +4785,9 @@ func ct_FUNC(node:*enode,lval:*elval)
            occupies a 16-byte slot so sp stays aligned -- so the alignment pad
            is always 0 there and the marshal/cleanup byte counts match. */
         nstack=cnt-target.nargreg;if(nstack<0)nstack=0;
-        if(cnt>target.nargreg)pad=(((Zsp-nstack*target.stackslot)%16)+16)%16;
-        else pad=(((Zsp-cnt*target.stackslot)%16)+16)%16;
-        if(pad)Zsp=modstk(Zsp-pad);
+        if(cnt>target.nargreg)pad=callpad(nstack);
+        else pad=callpad(cnt);
+        if(pad)Zsp=modstkpad(Zsp-pad);
         /* push each arg; a double is fpush'd as raw bits into its (word or
            16-byte) slot so the integer marshal loads it into the arg register
            unchanged -- riscv/mips always, x86_64/arm64 for variadic callees. */
@@ -4731,7 +4797,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         if(cnt>target.nargreg){marshal(target.nargreg);Zsp=modstk(Zsp+target.nargreg*target.stackslot);}
         else marshal(cnt);
         zcall(l->leaf.idx->name,0);
-        Zsp=modstk(savezsp);
+        Zsp=modstkpad(savezsp);
       }
     }
     else
@@ -4792,8 +4858,8 @@ func ct_FUNC(node:*enode,lval:*elval)
       if(mfp>8)error(">8 floating-point args");
       if((mcint>6)||(mfp>8)){lval->sort=L_ONREG;lval->idx=0;lval->offset=0;lval->typ=T_INT;return 0;}
       savezsp2=Zsp;
-      pad2=(((Zsp-cnt2*target.stackslot)%16)+16)%16;
-      if(pad2)Zsp=modstk(Zsp-pad2);
+      pad2=callpad(cnt2);
+      if(pad2)Zsp=modstkpad(Zsp-pad2);
       mj=cnt2-1;rr2=r;
       while(rr2){k=treetocode(rr2->l,&lval2);if(k)rvalue(&lval2);
         if(isfp(lval2.typ))fpush();else zpush();
@@ -4813,16 +4879,16 @@ func ct_FUNC(node:*enode,lval:*elval)
         else{margint(mi*target.stackslot,mireg);mireg=mireg+1;}
       }
       zcall(methodname,mfreg);
-      Zsp=modstk(savezsp2);
+      Zsp=modstkpad(savezsp2);
     }
     else
     {
       if(target.arch!=ARCH_I386)
       {
         savezsp2=Zsp;
-        if(cnt2>target.nargreg)pad2=(((Zsp-(cnt2-target.nargreg)*target.stackslot)%16)+16)%16;
-        else pad2=(((Zsp-cnt2*target.stackslot)%16)+16)%16;
-        if(pad2)Zsp=modstk(Zsp-pad2);
+        if(cnt2>target.nargreg)pad2=callpad(cnt2-target.nargreg);
+        else pad2=callpad(cnt2);
+        if(pad2)Zsp=modstkpad(Zsp-pad2);
       }
       while(r)
       {
@@ -4857,7 +4923,7 @@ func ct_FUNC(node:*enode,lval:*elval)
         if(cnt2>target.nargreg){marshal(target.nargreg);Zsp=modstk(Zsp+target.nargreg*target.stackslot);}
         else marshal(cnt2);
         zcall(methodname,0);
-        Zsp=modstk(savezsp2);
+        Zsp=modstkpad(savezsp2);
       }
       else
       {
@@ -4897,8 +4963,8 @@ func ct_FUNC(node:*enode,lval:*elval)
       icnt=0;irr=r;while(irr){icnt++;irr=irr->r;}
       if(icnt>target.nargreg)
       error("this many arguments in an indirect call are not supported yet");
-      ipad=(((Zsp-(icnt+1)*target.stackslot)%16)+16)%16;
-      if(ipad)Zsp=modstk(Zsp-ipad);
+      ipad=callpad(icnt+1);
+      if(ipad)Zsp=modstkpad(Zsp-ipad);
       if(treetocode(l,&lval2))rvalue(&lval2);   /* callee address */
       zpush();
       irr=r;
@@ -4913,7 +4979,7 @@ func ct_FUNC(node:*enode,lval:*elval)
       }
       marshal(icnt);
       icall(icnt*target.stackslot);
-      Zsp=modstk(isavezsp);
+      Zsp=modstkpad(isavezsp);
     }
     else
     {

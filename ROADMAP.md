@@ -44,7 +44,8 @@ Run the compiler on non-x86 CPUs. Cheap, thanks to the portable C seed.
 
 Make output target a pluggable choice instead of hard-wired i386. See
 [`RETARGET.md`](RETARGET.md) Part A. *(Merged to `main`; the seam has since
-carried four more backends — arm64/riscv64/mips64 in M3, plus FP in M4.)*
+carried five more backends — arm64/riscv64/mips64/ppc64le in M3, plus FP in
+M4.)*
 
 - ✅ Phase 0: i386 coupling audit ([`RETARGET-AUDIT.md`](RETARGET-AUDIT.md))
 - ✅ Invariance oracle: `transpiler/invariance.sh` (diff emitted `.s`; no `-m32`)
@@ -110,7 +111,7 @@ carried four more backends — arm64/riscv64/mips64 in M3, plus FP in M4.)*
   fixpoint reached**: UPLNC now self-hosts on four ISAs (i386, x86_64, arm64,
   riscv64). Validated under qemu-user; CI cross-builds + runs it under qemu
 - ✅ Per-target **fixpoint in CI** — x86_64 native, i386 `-m32`, arm64 native,
-  riscv64 + mips64 under qemu
+  riscv64 + mips64 + ppc64le under qemu
 - ✅ RISC-V **floating point** (D extension) — `fa0` accumulator, `fa1` 2nd
   operand; `fadd.d`/`fsub.d`/`fmul.d`/`fdiv.d`, `fcvt.l.d`(rtz)/`fcvt.d.l`
   conversions, `fld`/`fsd` (and `flw`+`fcvt.d.s` for the 4-byte `float`). The
@@ -182,6 +183,41 @@ carried four more backends — arm64/riscv64/mips64 in M3, plus FP in M4.)*
     arm64, and from 36.1 MB to 0.75 MB on riscv64.
   - *x86:* the i386 and x86_64 objects of every tracked unit are
     byte-identical.
+- ✅ **PPC64LE (POWER8+, ELFv2)** backend — `cd_write_ppc64`: `r3` accumulator,
+  `r4` 2nd operand, `r11`/`r12` scratch, `r31`/`sp` frame, per-function TOC in
+  `r2` (`.LCF<n>` anchor + `addis`/`addi` with `@ha`/`@l`). **Little-endian**
+  LP64 (`wordsize` 8). **No condition flags** → `cmpd`/`cmpld` + `isel` builds
+  0/1 results (r11/r12 preloaded), `cmpdi` + `beq`/`bne` for test-and-branch.
+  The operand stack pushes **16-byte slots** so `sp` stays 16-aligned at every
+  call boundary (an ELFv2 requirement, like arm64). Arguments in `r3`–`r10`
+  (`nargreg=8`); FP args travel as raw bits in these integer registers — the
+  variadic convention, what `printf` reads — exactly like riscv/mips, so no FP
+  calling convention of their own was needed and every FP golden prog runs
+  (full parity). Direct calls are `bl` + a linker
+  `nop` (the TOC-restore slot IFUNC PLT stubs need — glibc's `strncpy` et al.
+  clobber `r2` even in a static link); indirect calls go `mtctr`/`bctrl` (`bctr`
+  does not set LR). Two ELFv2-isms, each found by a crash the smaller targets
+  never hit: (1) a call site must reserve a **96-byte** parameter save area — a
+  variadic callee (`fprintf`) spills `r7`–`r10` into the *caller's* frame at
+  `32(r1)..95(r1)`, and a 32-byte pad let those spills clobber the caller's
+  saved `r29`/`r30` and locals (`callpad()` now returns 96 for ppc64; the new
+  `CD_CALLPAD` opcode — lowers like `CD_MODSTK` but peephole rule C never
+  merges it — only keeps the pads from being coalesced away); (2) `r29`/`r30`
+  are callee-saved under ELFv2, where the other targets treat them as
+  promotion-only, so non-leaf prologues save/restore them. A third guard is
+  redundant but kept: an `extsw` after `getchar`/`getc`/`fgetc` — the ABI's
+  "Return Values" section already requires the callee to sign-extend an `int`
+  return in `r3` ("sign extended or zero extended to 64 bits where necessary"),
+  and glibc's `getchar` complies (`extsw r3,r29` before every `blr`). Wide
+  literals load from a `.quad` pool (gas `li` takes only a 16-bit immediate);
+  leaf promotion uses the dead arg regs `r5`–`r7`, non-leaf `r29`/`r30`, and
+  the regspill saves `r8`–`r10`. **Self-host fixpoint reached**
+  (`fixpoint.sh ppc64le`, stage-2 ≡ stage-3 byte-for-byte on all five units,
+  under qemu-user; CI `fixpoint-ppc64le` job): UPLNC now self-hosts on **six**
+  ISAs (i386, x86_64, arm64, riscv64, mips64, ppc64le). All 129 corpus progs
+  run on ppc64le (`[10b]`: 134 ok / 0 fail), the five bench kernels are
+  checksum-gated, and the full suite is 1056/0. Plan + progress:
+  [`PPC64-PLAN.md`](PPC64-PLAN.md)
 - 💭 More targets (s390x/big-endian-host, WASM) only if anyone needs them
 
 ## M4 — Floating-point arithmetic ✅
