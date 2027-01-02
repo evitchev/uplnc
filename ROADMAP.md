@@ -185,6 +185,23 @@ M4.)*
     a changed offset or size.
   - *Test:* the new `struct_align` golden test, built by the old compiler,
     fails on every runnable target.
+  - **Follow-up (same day, from an external review):** three defects in the
+    first version. `ct_structasgn` and `copystructp` still copied word by
+    word, so a struct field at an odd offset faulted on strict-alignment
+    mips64: `ct_structasgn` now word-copies only when both operands are
+    word-aligned at that offset (`idalign`), and `copystructp` copies byte
+    by byte since the callee cannot know its sret pointer's alignment.
+    Local allocation rounded the size, not the resulting offset, so a double
+    after a 2-byte struct still landed 4-off on i386: `allocslot` now picks
+    the slot so `Zsp-k` is a multiple of the type's alignment, computed per
+    declarator name. And `struct S{S value;};` recursed forever in
+    `typealign`: `dostruct` now rejects by-value self-containment (pointer
+    self-reference stays legal).
+  - *Tests:* `local_align`, `packed_copy`, `packed_return` (golden, 42 on
+    every runnable target) and a `[4b]` rejection check for self-containing
+    structs. The i386 alignment and mips64 byte-copy fixes are verified by
+    assembly inspection -- this host has no 32-bit libc and its qemu-mips64
+    (4.2.1) masks unaligned faults.
 - ✅ **Functions 16-byte aligned on arm64 and riscv64, not 64 KiB** (2026-12).
   The shared ELF setup aligned every function, and every initialized global,
   with `.align 16`. x86's GAS counts that in bytes, but on arm64 and riscv

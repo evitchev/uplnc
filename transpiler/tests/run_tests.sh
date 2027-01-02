@@ -287,6 +287,18 @@ if [ -x "$LANGC" ] && [ -x "$LPP" ]; then
         bad "bad syntax diagnostic"
     fi
 
+    # A structure may not contain itself by value (that would recurse
+    # forever in layout); a self-reference through a pointer stays legal.
+    printf 'struct S{S value;};\nfunc main(){return 42;}\n' > "$TMPD/uplnc_self_field.e"
+    if "$LPP" "$TMPD/uplnc_self_field.e" 2>/dev/null \
+            | timeout 10 "$LANGC" -march=x86_64 > "$TMPD/uplnc_self_field.s" 2>"$TMPD/uplnc_self_field.err"; then
+        bad "self-containing struct exits nonzero"
+    elif grep -q 'contains itself' "$TMPD/uplnc_self_field.err"; then
+        ok "self-containing struct rejected without a crash"
+    else
+        bad "self-containing struct diagnostic"
+    fi
+
     printf 'func main(){var == 1;}\n' > "$TMPD/uplnc_bad_local_init.e"
     if "$LPP" "$TMPD/uplnc_bad_local_init.e" 2>/dev/null \
             | "$LANGC" -march=x86_64 > "$TMPD/uplnc_bad_local_init.s" 2>"$TMPD/uplnc_bad_local_init.err"; then

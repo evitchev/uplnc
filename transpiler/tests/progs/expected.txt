@@ -125,6 +125,9 @@ byte_ret 42
 struct_use 42
 struct_temp 42
 struct_align 42
+local_align 42
+packed_copy 42
+packed_return 42
 block_scope 42
 long_names 42
 fp_discard 42

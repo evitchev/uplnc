@@ -782,37 +782,42 @@ func dostruct()
       istyp=1;
     }
     ns();
-    /*if(!symname(fname)){
-    error("field name expected");
-    reset();
-    }*/
-    for(lsptr=lst;lsptr;lsptr=lsptr->next)
-    {
-      offs=alignup(offs,typealign(t));   /* a field sits on its own boundary */
-      comment();outstr("adding ");outstr(lsptr->sym.name);
-      outstr(":");outdec(t);nl();
-      if(!ttop)
-      {
-        typtab[res].type=afield(t,lsptr->sym.name,offs);
-        ttop=typtab[res].type;
-      }
+    /* A structure may refer to itself through a pointer only: by value it
+       would recurse forever in layout (typealign/gettsize walk the field
+       list), so reject it here, before the field is added. */
+    {var int:bt;bt=t;
+      while((bt>=F_TYPE)&&(bt<typptr)&&(typtab[bt].sort==V_ARR))bt=typtab[bt].type;
+      if((bt>=F_TYPE)&&(bt<typptr)&&(typtab[bt].sort==V_STR)&&(bt==res))
+      error("structure contains itself by value");
       else
+      for(lsptr=lst;lsptr;lsptr=lsptr->next)
       {
-        var int:alpha;
+        offs=alignup(offs,typealign(t));   /* a field sits on its own boundary */
+        comment();outstr("adding ");outstr(lsptr->sym.name);
+        outstr(":");outdec(t);nl();
+        if(!ttop)
+        {
+          typtab[res].type=afield(t,lsptr->sym.name,offs);
+          ttop=typtab[res].type;
+        }
+        else
+        {
+          var int:alpha;
+          comment();outstr("ttop=");outdec(ttop);nl();
+          alpha=afield(t,lsptr->sym.name,offs);   /* it may move fieldtab */
+          fieldtab[ttop].next=alpha;
+          ttop=alpha;
+        }
         comment();outstr("ttop=");outdec(ttop);nl();
-        alpha=afield(t,lsptr->sym.name,offs);   /* it may move fieldtab */
-        fieldtab[ttop].next=alpha;
-        ttop=alpha;
-      }
-      comment();outstr("ttop=");outdec(ttop);nl();
-      prstrct(res);
-      /**top=afield(t,lsptr->sym.name,offs);
+        prstrct(res);
+        /**top=afield(t,lsptr->sym.name,offs);
     comment();outstr("*top=");outdec(*top);nl();
     top=&fieldtab[*top].next;*/
-      if(typealign(t)>maxal)maxal=typealign(t);
-      offs=offs+gettsize(t);
+        if(typealign(t)>maxal)maxal=typealign(t);
+        offs=offs+gettsize(t);
+      }
+      delsymlist(lst);
     }
-    delsymlist(lst);
   }
   comment();
   outstr("2typptr=");
@@ -2338,26 +2343,35 @@ func statemen()
   }
   return lastst;
 }
+/* the alignment guaranteed for an L_ID operand's address: a .comm global
+   carries typealign of its type, a local's frame base is word-aligned and
+   its offset was allocated on the type's boundary; the address is the
+   largest power of two dividing both. Anything else (a parameter, a
+   pointer chase) guarantees nothing. */
+func idalign(e:*elval)
+{
+  var int:a;
+  if(!e->idx)return 1;
+  if(e->idx->sort==S_VARG)a=typealign(e->idx->type);
+  else if(e->idx->sort==S_VARL)a=target.wordsize;
+  else return 1;
+  while((a>1)&&(e->offset&(a-1)))a=a/2;
+  return a;
+}
 /* M6 2b: copy a struct (the lvalue `src`) through the pointer held in the local
-   `sretsym` -- i.e. *sretsym = src. Word-by-word (byte tail if any): load the
-   pointer, push it, load the source word, store it through the popped pointer at
-   the running offset. Used by doreturn to write the result into the caller's
-   sret location. */
+   `sretsym` -- i.e. *sretsym = src. Byte by byte: load the pointer, push it,
+   load the source byte, store it through the popped pointer at the running
+   offset. Used by doreturn to write the result into the caller's sret
+   location. */
 func copystructp(sretsym:*ssym,src:*elval)
 {
   var elval:pw,sw,dp;
-  var int:n,off,ws;
+  var int:n,off;
   n=typtab[src->typ].size;
-  ws=target.wordsize;
   off=0;
-  while(off+ws<=n)
-  {
-    pw.sort=L_ID;pw.idx=sretsym;pw.offset=0;pw.typ=T_INTP;getmem(&pw);
-    zpush();
-    sw.sort=L_ID;sw.idx=src->idx;strcp(sw.name,src->name);sw.offset=src->offset+off;sw.typ=T_INT;getmem(&sw);
-    dp.sort=L_SP;dp.offset=off;dp.typ=T_INT;store(&dp);
-    off=off+ws;
-  }
+  /* The destination is a runtime pointer (the hidden sret parameter): the
+     callee cannot know its alignment, so copy byte by byte -- a word store
+     at base+1 faults on strict-alignment targets. */
   while(off<n)
   {
     pw.sort=L_ID;pw.idx=sretsym;pw.offset=0;pw.typ=T_INTP;getmem(&pw);
@@ -2388,7 +2402,7 @@ func mkstemp(typ:int)
   nm[k++]='0'+(n%10);
   nm[k]=0;
   k=gettsize(typ);
-  k=alignup(k,typealign(typ));k=slotup(k);
+  k=allocslot(k,typealign(typ));
   sym=addloc(nm,S_VARL,1,Zsp-k,typ);
   Zsp=modstk(Zsp-k);
   return sym;
@@ -2589,7 +2603,7 @@ func addlocpre(nm:*char,t:int,iscnst:int)
 func fixlocslot(idx:*ssym,t:int)
 {
   var int:k;
-  k=gettsize(t);k=alignup(k,typealign(t));k=slotup(k);
+  k=allocslot(gettsize(t),typealign(t));
   idx->type=t;
   idx->offset=Zsp-k;
   Zsp=modstk(Zsp-k);
@@ -2624,10 +2638,6 @@ func dolocvar()
     k=gettsize(typ);
     comment();
     outstr("size:");
-    outdec(k);
-    nl();
-    k=alignup(k,typealign(typ));k=slotup(k);
-    comment();
     outdec(k);
     nl();
   }
@@ -2666,10 +2676,6 @@ func dolocvar()
     outstr("size:");
     outdec(k);
     nl();
-    k=alignup(k,typealign(typ));k=slotup(k);
-    comment();
-    outdec(k);
-    nl();
   }
   /* read and clear before any nested parse (a sizeof in the initializer calls
      gettypen) can see a stale flag */
@@ -2698,6 +2704,12 @@ func dolocvar()
     {
       error("local multidef");
     }
+    /* sized per name: each allocation moves Zsp, and the resulting offset
+       must be a multiple of the type's alignment (allocslot) */
+    k=allocslot(gettsize(typ),typealign(typ));
+    comment();
+    outdec(k);
+    nl();
     idx=addloc(lptr->sym.name,S_VARL,1,Zsp-k,typ);
     idx->line=cline;        /* the unused-variable warning cites this line */
     strcp(idx->wfile,cfile);
@@ -3284,6 +3296,18 @@ func slotup(n:int)
   if(target.stackslot&&(n%target.stackslot))
   n=n+target.stackslot-(n%target.stackslot);
   return n;
+}
+/* frame slot for a k-byte object whose alignment is a: the smallest multiple
+   of slotup that is >= k and leaves the resulting offset (Zsp-k) a multiple
+   of a. Rounding the size alone is not enough -- after a 2-byte struct takes
+   a 4-byte slot, an 8-byte double allocated as k=8 still lands 4-off. Zsp is
+   always a multiple of the wordsize, so stepping by slotup reaches the
+   needed residue. */
+func allocslot(k:int,a:int)
+{
+  k=slotup(k);
+  while((a>1)&&((Zsp-k)%a))k=k+target.stackslot;
+  return k;
 }
 func inittarget_i386()
 {
@@ -3884,20 +3908,27 @@ func ct_structasgn(node:*enode,dst:*elval,lval:*elval)
   ws=target.wordsize;
   off=0;
   /* a global load reads the symbol name from elval.name, a store from
-     idx->name (existing asymmetry), so copy both into each word lval. */
-  while(off+ws<=n)
-  {
-    sw.sort=L_ID;sw.idx=src.idx;strcp(sw.name,src.name);sw.offset=src.offset+off;sw.typ=T_INT;
-    dw.sort=L_ID;dw.idx=dst->idx;strcp(dw.name,dst->name);dw.offset=dst->offset+off;dw.typ=T_INT;
-    getmem(&sw);store(&dw);
-    off=off+ws;
-  }
+     idx->name (existing asymmetry), so copy both into each word lval.
+     A word chunk is used only when both operands are word-aligned at
+     this offset (idalign); a field at an odd offset -- or a struct whose
+     alignment is below the word -- copies byte by byte, or a strict-
+     alignment target faults on the unaligned load/store. */
   while(off<n)
   {
-    sw.sort=L_ID;sw.idx=src.idx;strcp(sw.name,src.name);sw.offset=src.offset+off;sw.typ=T_CHAR;
-    dw.sort=L_ID;dw.idx=dst->idx;strcp(dw.name,dst->name);dw.offset=dst->offset+off;dw.typ=T_CHAR;
-    getmem(&sw);store(&dw);
-    off=off+1;
+    sw.sort=L_ID;sw.idx=src.idx;strcp(sw.name,src.name);sw.offset=src.offset+off;
+    dw.sort=L_ID;dw.idx=dst->idx;strcp(dw.name,dst->name);dw.offset=dst->offset+off;
+    if((off+ws<=n)&&(idalign(&sw)>=ws)&&(idalign(&dw)>=ws))
+    {
+      sw.typ=T_INT;dw.typ=T_INT;
+      getmem(&sw);store(&dw);
+      off=off+ws;
+    }
+    else
+    {
+      sw.typ=T_CHAR;dw.typ=T_CHAR;
+      getmem(&sw);store(&dw);
+      off=off+1;
+    }
   }
   lval->sort=L_ID;lval->idx=dst->idx;lval->offset=dst->offset;lval->typ=dst->typ;
   return 0;
