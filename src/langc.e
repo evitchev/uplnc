@@ -659,7 +659,7 @@ func dostruct()
   var [NAMESIZE]char:sname;
   var [NAMESIZE]char:fname;
   var int:t;
-  var int:sz;
+  var int:maxal;
   /*var *int:top;*/
   var int:ttop;
   var int:offs;
@@ -686,6 +686,7 @@ func dostruct()
   ttop=0;/*top=&typtab[res].type*//*typtype+res*/;
   /* *top=0;*/typtab[res].type=0;
   offs=0;
+  maxal=1;
   while(1){
     blanks();
     if(iseof)break;
@@ -787,6 +788,7 @@ func dostruct()
     }*/
     for(lsptr=lst;lsptr;lsptr=lsptr->next)
     {
+      offs=alignup(offs,typealign(t));   /* a field sits on its own boundary */
       comment();outstr("adding ");outstr(lsptr->sym.name);
       outstr(":");outdec(t);nl();
       if(!ttop)
@@ -807,8 +809,8 @@ func dostruct()
       /**top=afield(t,lsptr->sym.name,offs);
     comment();outstr("*top=");outdec(*top);nl();
     top=&fieldtab[*top].next;*/
-      sz=roundup(gettsize(t));
-      offs=offs+sz;
+      if(typealign(t)>maxal)maxal=typealign(t);
+      offs=offs+gettsize(t);
     }
     delsymlist(lst);
   }
@@ -816,7 +818,7 @@ func dostruct()
   outstr("2typptr=");
   outdec(typptr);
   nl();
-  typtab[res].size=offs;
+  typtab[res].size=alignup(offs,maxal);
   needbrac(trcomp/*"}"*/);
   ns();
   comment();
@@ -2386,7 +2388,7 @@ func mkstemp(typ:int)
   nm[k++]='0'+(n%10);
   nm[k]=0;
   k=gettsize(typ);
-  k=roundup(k);k=slotup(k);
+  k=alignup(k,typealign(typ));k=slotup(k);
   sym=addloc(nm,S_VARL,1,Zsp-k,typ);
   Zsp=modstk(Zsp-k);
   return sym;
@@ -2587,7 +2589,7 @@ func addlocpre(nm:*char,t:int,iscnst:int)
 func fixlocslot(idx:*ssym,t:int)
 {
   var int:k;
-  k=gettsize(t);k=roundup(k);k=slotup(k);
+  k=gettsize(t);k=alignup(k,typealign(t));k=slotup(k);
   idx->type=t;
   idx->offset=Zsp-k;
   Zsp=modstk(Zsp-k);
@@ -2624,7 +2626,7 @@ func dolocvar()
     outstr("size:");
     outdec(k);
     nl();
-    k=roundup(k);k=slotup(k);
+    k=alignup(k,typealign(typ));k=slotup(k);
     comment();
     outdec(k);
     nl();
@@ -2664,7 +2666,7 @@ func dolocvar()
     outstr("size:");
     outdec(k);
     nl();
-    k=roundup(k);k=slotup(k);
+    k=alignup(k,typealign(typ));k=slotup(k);
     comment();
     outdec(k);
     nl();
@@ -3227,6 +3229,40 @@ func inittarget_elf()
   target.directop=0;    /* backends opt in once their op lowerings use r2nd() */
   target.nlocalreg=0;   /* register-rich targets override; i386 has none */
   target.nnonleafreg=0; /* 64-bit targets override with free callee-saved regs */
+}
+/* round n up to a multiple of a (a power of two: 1, 4 or 8) */
+func alignup(n:int,a:int)
+{
+  if((a>1)&&(n&(a-1)))n=n+a-(n&(a-1));
+  return n;
+}
+/* the natural alignment of a type: char 1, float 4, double and long long 8
+   (on i386 too, as commalign asks for globals), an array its element's, a
+   structure its largest field's (method slots take no data). Anything else --
+   int, unsigned, a pointer -- the word. This is the alignment a struct field
+   sits on, and the size a struct is rounded up to. */
+func typealign(t:int)
+{
+  var int:k,a,m;
+  if((t==T_CHAR)||(t==T_UCHAR))return 1;
+  if(t==T_FLOAT)return 4;
+  if((t==T_DOUBLE)||is64(t))return 8;
+  if((t>=F_TYPE)&&(t<typptr)&&(typtab[t].sort==V_ARR))return typealign(typtab[t].type);
+  if((t>=F_TYPE)&&(t<typptr)&&(typtab[t].sort==V_STR))
+  {
+    m=1;k=typtab[t].type;
+    while(k)
+    {
+      if(typtab[fieldtab[k].type].sort!=V_FNC)
+      {
+        a=typealign(fieldtab[k].type);
+        if(a>m)m=a;
+      }
+      k=fieldtab[k].next;
+    }
+    return m;
+  }
+  return target.wordsize;
 }
 /* round a data size/offset up to the alignment unit: a word on strict-alignment
    targets (mips faults on an unaligned ld/sd), else 4 as the i386 heritage. */
@@ -6892,20 +6928,16 @@ func dumpglbs()
     }
   }
 }
-/* the alignment a global's .comm asks for. A char stays byte-aligned. Anything
-   else is aligned to the word, where the target loads its words and pointers
-   whole -- mips faults on a misaligned ld/sd, riscv may trap to emulate one --
-   and where LeakSanitizer looks for pointers (4-aligned 8-byte globals hid the
-   heap blocks they pointed to, which it then reported as leaked). A 64-bit
-   scalar, or an array of them, is aligned to 8 on i386 too. */
+/* the alignment a global's .comm asks for: the type's natural alignment
+   (typealign) -- a char 1, a float 4, the word for int and pointers, 8 for a
+   double or long long (on i386 too), an array its element's, a structure its
+   largest field's. The word is where a target loads its words and pointers
+   whole -- mips faults on a misaligned ld/sd, riscv may trap to emulate one
+   -- and where LeakSanitizer looks for pointers (4-aligned 8-byte globals hid
+   the heap blocks they pointed to, which it then reported as leaked). */
 func commalign(t:int)
 {
-  var int:e;
-  if(t==T_CHAR)return 1;
-  e=t;
-  while((e>=F_TYPE)&&(e<typptr)&&(typtab[e].sort==V_ARR))e=typtab[e].type;
-  if((e==T_DOUBLE)||is64(e))return 8;
-  return target.wordsize;
+  return typealign(t);
 }
 /* one scalar element of type elem: byte types MUST emit one byte -- a .quad
    would put the value at the wrong end of the symbol on a big-endian target

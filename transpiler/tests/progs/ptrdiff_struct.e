@@ -1,6 +1,7 @@
 /* Pointer subtraction over a non-power-of-two element size.
-   The struct lays out to 12 bytes under UPLNC's current struct layout, so the
-   x86 backends must use real register division rather than invalid div $imm. */
+   The struct lays out naturally to 3 bytes (three char fields, 1-aligned),
+   so the x86 backends must use real register division rather than invalid
+   div $imm. */
 struct S { char a; char b; char c; };
 func main()
 {

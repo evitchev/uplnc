@@ -221,10 +221,12 @@ pointers.
 ### 4.3 Structure layout
 
 Structure fields remain in declaration order. A method slot occupies no data.
-The first data field has offset zero. Each field consumes its size rounded up
-to the target's structure-layout unit: 4 bytes on i386, x86_64, arm64, and
-riscv64; 8 bytes on mips64. The structure size is the sum of those rounded
-field extents. `sizeof` reports the resulting size.
+The first data field has offset zero. Each field sits on a boundary for its
+own type: a char at 1 byte, a float at 4, an int, unsigned or pointer at the
+target's word size, a double or long long at 8 (on i386 too), and a nested
+structure at its largest field's alignment. The structure size is the end of
+its last field rounded up to its largest field alignment. `sizeof` reports
+the resulting size.
 
 This is the UPLNC layout, not a promise of C structure ABI compatibility.
 

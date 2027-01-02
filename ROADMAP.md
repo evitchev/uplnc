@@ -170,9 +170,21 @@ M4.)*
   - *Test:* the new `global_align` golden test, built by the old compiler,
     fails on all four targets that changed.
 
-  **Still 4-aligned off mips:** struct fields, which `roundup` lays out in
-  4-byte steps. On x86_64 a pointer after a char member sits at offset 4.
-  That needs a layout change of its own, which changes struct sizes.
+- ✅ **Struct fields naturally aligned on every target** (2027-01). `dostruct`
+  laid each field out in 4-byte steps off mips, so a pointer after a char
+  member sat at offset 4 on x86_64. Fields now sit on their own type's
+  boundary via `typealign()` — char 1, float 4, int/pointer the word, double
+  and long long 8 (on i386 too), a nested struct its largest field's — and a
+  struct's size is rounded up to that largest alignment. Local slots use the
+  same alignment (only i386's 4-byte `slotup` could otherwise put a double
+  or struct local 4-off), and `commalign()` now delegates to `typealign()`,
+  so an uninitialized struct global asks for its struct's alignment.
+  - *What changed:* only struct offsets/sizes and the `.comm` alignment of
+    float and struct globals. 30 of 1584 corpus configurations (132 programs
+    x 6 targets x with/without `-g`) differ, and every differing line carries
+    a changed offset or size.
+  - *Test:* the new `struct_align` golden test, built by the old compiler,
+    fails on every runnable target.
 - ✅ **Functions 16-byte aligned on arm64 and riscv64, not 64 KiB** (2026-12).
   The shared ELF setup aligned every function, and every initialized global,
   with `.align 16`. x86's GAS counts that in bytes, but on arm64 and riscv
